@@ -239,7 +239,7 @@ public class ParkingRecordService {
                 .entryTime(now)
                 .status(ok ? RecordStatus.ENTERED : RecordStatus.NEEDS_CHECK)
                 .build());
-        notifyEntry(branch, plate, ok, record.getRecordId()); // 메서드 notifyEntry()
+        notifyEntry(branch, plate, ok, record.getRecordId()); // 메서드 notifyEntry() -> 확인이 필요하다면 관리자에게 알린다.
         return new PlateSaveResult(order, plate, ok ? "입차 기록 생성" : "입차 기록 생성 (확인 필요)", record.getRecordId());
     }
 
