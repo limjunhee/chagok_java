@@ -19,6 +19,8 @@ import java.util.Optional;
 import com.example.chagok.Parking_record.model.dto.PlateSaveResult;
 import com.example.chagok.Parking_record.service.ParkingRecordVideoService.Direction;
 import com.example.chagok.vehicle.model.entity.VehicleType;
+import com.example.chagok.notification.model.entity.NotificationType;
+import com.example.chagok.notification.service.NotificationService;
 
 import tools.jackson.databind.JsonNode;
 
@@ -51,6 +53,7 @@ public class ParkingRecordService {
     private final VehicleRepository vehicleRepository;
     private final AccessChecker accessChecker;
     private final RegisterRepository registerRepository;
+    private final NotificationService notificationService;
 
     // 30. 주차기록 추가 (입차)
     @Transactional
@@ -236,7 +239,21 @@ public class ParkingRecordService {
                 .entryTime(now)
                 .status(ok ? RecordStatus.ENTERED : RecordStatus.NEEDS_CHECK)
                 .build());
+        notifyEntry(branch, plate, ok, record.getRecordId()); // 메서드 notifyEntry()
         return new PlateSaveResult(order, plate, ok ? "입차 기록 생성" : "입차 기록 생성 (확인 필요)", record.getRecordId());
+    }
+
+    // 입차 알림: 번호판 확인 필요 → NEEDS_CHECK
+    // TODO: '미등록 차량' 관련 알림은 등록 기준이 회의에서 정해지면 추가하자. 미등록 기준이 정해지면 else if만 추가하면 되게 하기 위해 메서드로 뺐음.
+    private void notifyEntry(BranchEntity branch, String plate, boolean ok, Long recordId) {
+        // 인식 상태가 OK가 아니라면? == NEEDS_CHECK로 저장되었다면?
+        if (!ok) {
+            notificationService.notifyBranchAdmins(branch.getBranchId(), NotificationType.NEEDS_CHECK,
+            plate + "차량 번호판 확인이 필요합니다.", recordId);
+        }
+
+        // 정상 인식 시 -> 알림 없다
+        // 이미 주차중이면 -> enter가 먼저 return해서 알림 없다
     }
 
     // 출차: 아직 출차 안 한 기록에 출차 시각과 EXITED 상태
@@ -254,4 +271,5 @@ public class ParkingRecordService {
         record.setStatus(RecordStatus.EXITED);
         return new PlateSaveResult(order, plate, "출차 처리", record.getRecordId());
     }
+
 }
