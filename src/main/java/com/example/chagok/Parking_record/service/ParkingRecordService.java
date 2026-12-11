@@ -249,7 +249,7 @@ public class ParkingRecordService {
         // 인식 상태가 OK가 아니라면? == NEEDS_CHECK로 저장되었다면?
         if (!ok) {
             notificationService.notifyBranchAdmins(branch.getBranchId(), NotificationType.NEEDS_CHECK,
-            plate + "차량 번호판 확인이 필요합니다.", recordId);
+            plate + " 차량 번호판 확인이 필요합니다.", recordId);
         }
 
         // 정상 인식 시 -> 알림 없다
