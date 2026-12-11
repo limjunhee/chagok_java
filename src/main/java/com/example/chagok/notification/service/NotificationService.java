@@ -27,6 +27,10 @@ import lombok.RequiredArgsConstructor;
 @RequiredArgsConstructor
 public class NotificationService {
 
+    // 주차 기록이 바뀌었다는 화면 갱신 신호 이름
+    // React가 이 이름으로 받는다.
+    public static final String PARKING_CHANGED = "parking";
+
     private final NotificationRepository notificationRepository;
     private final AdminRepository adminRepository;
     private final AccessChecker accessChecker;
@@ -57,6 +61,7 @@ public class NotificationService {
                         .relatedId(relatedId)
                         .build())
                 .toList();
+
         notificationRepository.saveAll(notifications);
 
         // DB 저장이 확정(커밋)된 뒤에 전송
@@ -66,6 +71,25 @@ public class NotificationService {
             public void afterCommit() {
                 for (NotificationEntity notification : notifications) {
                     sseService.send(notification.getAdminId(), "notification", NotificationDto.from(notification));
+                }
+            }
+        });
+    }
+
+    // 한 지점의 관리자 모두에게 화면 갱신 신호만 보내기 (DB에 알림 저장 X)
+    // 저장이 확정(커밋)된 뒤에 보낸다 -> 화면을 다시 불러왔을 때, 바뀐 값이 보이도록
+    @Transactional // 트랜잭션 밖에서 불려도 동작하게 하기 위한 안전장치
+                   // saveRecognition 안에서 부르면 그 트랜잭션에 합류한다.
+    public void signalBranchAdmins(Long branchId, String eventName){
+        List<Long> adminIds = adminRepository.findAllByBranch_BranchId(branchId).stream()
+                                .map(AdminEntity::getAdminId)
+                                .toList();
+        
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override 
+            public void afterCommit() {
+                for (Long adminId : adminIds) {
+                    sseService.send(adminId, eventName, "changed");
                 }
             }
         });

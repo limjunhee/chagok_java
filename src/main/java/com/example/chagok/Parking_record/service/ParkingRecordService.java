@@ -222,6 +222,13 @@ public class ParkingRecordService {
                 results.add(exit(branch, plate, now, order));
             }
         }
+
+        // 입차·출차가 하나라도 저장됐으면 지점 관리자 화면에 갱신 신호 (대시보드 숫자 등)
+        // 차마다 X, 영상 하나당 한 번 -> 영상 하나에 차 5대일 때 신호 5번 가는 걸 방지
+        if (results.stream().anyMatch(r -> r.recordId() != null)) {
+            notificationService.signalBranchAdmins(branch.getBranchId(), NotificationService.PARKING_CHANGED);
+        }
+
         return results;
     }
 
