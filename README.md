@@ -1,66 +1,121 @@
-# chagok
+<div align="center">
 
-## 로컬 실행 환경 설정 (.env)
+# 차곡 · CHAGOK
 
-JWT 서명에 쓰는 비밀 값(`JWT_SECRET`)은 git에 올리지 않고, 각자 PC의 `.env` 파일에 둡니다.
-`application.properties`는 `jwt.secret=${JWT_SECRET}`로 값을 읽기만 하고, `.env`는 `.gitignore`로 제외되어 있습니다.
+**객체 탐지 기반 주차장 통합 관리 서비스**
 
-> `.env`가 없거나 값이 비어 있으면 서버가 `Could not resolve placeholder 'JWT_SECRET'` 오류로 시작되지 않습니다.
+<img src="https://img.shields.io/badge/Java-21-437291?style=flat-square" alt="Java 21">
+<img src="https://img.shields.io/badge/Spring_Boot-4.2.0-6DB33F?style=flat-square&amp;logo=springboot&amp;logoColor=white" alt="Spring Boot 4.2.0">
+<img src="https://img.shields.io/badge/PostgreSQL-4169E1?style=flat-square&amp;logo=postgresql&amp;logoColor=white" alt="PostgreSQL">
 
-### 1. 비밀 값 만들기
+[구현 화면](#구현-화면) · [주요 기능](#주요-기능) · [서비스 아키텍처](#서비스-아키텍처) · [관련 저장소](#관련-저장소) · [로컬 실행](#로컬-실행)
 
-PowerShell에서 아래 명령을 실행하면 32바이트 난수를 Base64로 만든 값이 출력됩니다.
+</div>
 
-```powershell
-$b = New-Object byte[] 32; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b); [Convert]::ToBase64String($b)
-```
+## 프로젝트 소개
 
-- 값은 **Base64 형식, 32바이트 이상**이어야 합니다. 위 명령을 쓰면 조건을 만족합니다.
-- 팀원마다 서로 다른 값을 써도 됩니다. 토큰은 각자 띄운 서버가 발급하고 검증합니다.
+**차곡(CHAGOK)**은 영상에서 차량·번호판·주차면 정보를 찾아 입출차 기록과 주차 현황을 연결하는 서비스입니다. 관리자는 웹에서 지점별 점유 상태와 확인 필요 기록을 살펴보고, 고객은 앱에서 빈자리와 등록 차량의 주차 위치를 확인합니다.
 
-### 2. `.env` 파일 만들기x
+이 저장소는 **Spring Boot 백엔드**입니다. 회원·관리자 인증, 차량과 주차면 관리, 입출차 기록, 결제와 관리자 알림을 담당합니다.
 
-프로젝트 루트(`build.gradle`이 있는 폴더)에 이름이 정확히 **`.env`** 인 파일을 만들고, 1번에서 나온 값을 넣습니다.
+## 구현 화면
+
+| 관리자 웹 | 고객 앱 |
+| :---: | :---: |
+| <br><br><!-- 관리자 웹 화면 삽입 위치 --><br><br> | <br><br><!-- 고객 앱 화면 삽입 위치 --><br><br> |
+| 지점·층별 점유 현황 · 입출차 관제 | 주차 지도 · 내 차 찾기 |
+
+## 관련 저장소
+
+| 저장소 | 역할 |
+| --- | --- |
+| **chagok_java** | 주차 업무·인증·관리자 알림 백엔드 |
+| [chagok_react](https://github.com/ericj706/chagok_react) | 관리자 웹 · React, Vite, Axios |
+| [chagok_flutter](https://github.com/ericj706/chagok_flutter) | 고객 앱 · Flutter, Dart |
+| [chagok_python](https://github.com/ericj706/chagok_python) | 영상 분석 API · FastAPI, OpenCV, YOLO, ONNX Runtime |
+| [chagok_deploy](https://github.com/ericj706/chagok_deploy) | 통합 연동 검사와 배포 구성 |
+
+## 주요 기능
+
+| 기능 | 백엔드에서 처리하는 내용 |
+| --- | --- |
+| 인증·접근 제어 | 회원가입, 회원·관리자 JWT 인증, 회원 본인·등록 차량·관리자 담당 지점 단위의 접근 검사 |
+| 시설·점유 현황 | 지점·층·구역·주차면 관리, 인식된 주차면 일괄 등록, 층별 점유·빈자리 집계 |
+| 영상 분석·입출차 | FastAPI에 영상 분석 요청, 번호판과 차량 정보 연결, 입차 기록 생성 및 출차 처리 |
+| 확인 필요 기록·알림 | 관리자 담당 지점의 `NEEDS_CHECK` 목록, 상태 변경 시각, SSE 구독 및 알림 읽음 처리 |
+| 주차 요금·통계 | 주차 요금 조회, 결제 준비·승인·실패 기록, 주간 운영 통계 조회 |
+
+## 서비스 아키텍처
+
+[![관리자 웹과 고객 앱이 Spring Boot에 연결되고 Spring Boot가 PostgreSQL과 FastAPI를 사용하는 차곡 시스템 구성도](docs/images/chagok-architecture.png)](docs/images/chagok-architecture.png)
+
+- **업무 처리** · 관리자 웹과 고객 앱은 JWT가 적용된 REST API를 호출합니다. Spring Boot는 주차장·차량·입출차 데이터를 PostgreSQL에서 조회하고 저장합니다.
+- **영상 분석** · Spring Boot가 `RestClient`로 분석을 요청하면 FastAPI가 OpenCV와 ONNX Runtime으로 영상을 처리해 차량·번호판·주차면 분석 결과를 반환합니다.
+- **실시간 알림** · Spring Boot가 담당 지점 관리자의 웹 화면에 SSE로 알림을 보냅니다.
+
+## 기술적 고민과 해결
+
+- **미확인 주차면의 빈자리 오집계** · 점유 상태를 `OCCUPIED`, `EMPTY`, `UNKNOWN`으로 저장하고, 대시보드에서 각 상태를 별도로 집계합니다. [DashboardService](src/main/java/com/example/chagok/dashboard/service/DashboardService.java)
+- **알림과 저장 시점의 차이** · 알림을 DB에 저장한 뒤 커밋이 완료되면 SSE를 전송합니다. 이전 알림과 읽음 상태는 알림 목록 API에서 확인할 수 있습니다. [NotificationService](src/main/java/com/example/chagok/notification/service/NotificationService.java)
+- **확인 필요 기록의 시각 추적** · 기록 생성 및 상태가 실제로 바뀔 때 변경 시각을 기록합니다. 과거 데이터에 보완 시각을 사용한 경우에는 응답에 추정 여부를 표시합니다. [위반 주차 연동 문서](docs/violation-records.md)
+
+## 기술 스택
+
+| 영역 | 사용 기술 |
+| --- | --- |
+| 백엔드 | Java 21, Spring Boot 4.2.0, Spring MVC, Gradle |
+| 인증·저장 | Spring Security, JWT, BCrypt, Spring Data JPA, Hibernate, PostgreSQL |
+| 통신·알림 | RestClient, SSE, Spring Scheduler |
+| 영상 분석 | Python, FastAPI, OpenCV, YOLO, OCR, ONNX Runtime |
+| 클라이언트 | React 19, Vite, Axios, Flutter, Dart |
+| 빌드·운영 | GitHub Actions, Docker |
+
+GitHub Actions에서 Java 21로 Gradle 테스트와 실행 JAR 빌드를 수행합니다. [Java CI](.github/workflows/java-ci.yml)
+
+## 개발 현황
+
+| 상태 | 범위 |
+| --- | --- |
+| 연동 확인 | 회원가입·JWT 로그인, React·Flutter 인증, 주차 현황 조회, 번호판 인식 결과의 입출차 저장 |
+| 통합 검증 중 | 주차면·차량·주차 기록 상태 동기화, 업무 이벤트별 알림, 영상 시연 |
+| 확장 목표 | 차량 유형·회원 등급별 주차면 안내, AWS RDS 공용 DB 구성 |
+
+관리자 웹의 확인 필요 목록 연동 범위와 시연용 화면을 정리했습니다. [위반 주차 연동 문서](docs/violation-records.md)
+
+## 로컬 실행
+
+<details>
+<summary><b>PostgreSQL 설정부터 Spring Boot 실행까지</b></summary>
+
+1. JDK 21과 PostgreSQL을 준비합니다. DB 이름은 `chagok`이며, 접속 정보를 로컬 환경에 맞춥니다. [application.properties](src/main/resources/application.properties)
+2. 저장소 루트에 `.env`를 UTF-8(BOM 없음)으로 만들고 아래 값을 따옴표 없이 설정합니다. 비밀키는 32바이트 이상의 난수를 Base64로 인코딩해 사용합니다.
 
 ```properties
-JWT_SECRET=1번에서_출력된_값
+JWT_SECRET=Base64로_인코딩한_32바이트_이상의_비밀키
+JWT_EXPIRATION_MS=3600000
 ```
 
-- 파일 이름은 `.env` 그대로여야 합니다. `JWT_SECRET.env`, `.env.txt`처럼 바꾸면 git에서 제외되지 않고 서버도 읽지 못합니다.
-- 값에 따옴표(`"`)를 붙이지 않습니다.
-- 메모장으로 만들 경우 인코딩은 **UTF-8**(BOM 없음)로 저장합니다.
-
-PowerShell로 한 번에 만들 수도 있습니다. 프로젝트 루트에서 실행하세요.
+PowerShell에서 비밀키를 생성할 수 있습니다.
 
 ```powershell
-$b = New-Object byte[] 32; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b); "JWT_SECRET=" + [Convert]::ToBase64String($b) | Out-File -Encoding ascii .env
+$jwtBytes = New-Object byte[] 32
+$jwtRng = [Security.Cryptography.RandomNumberGenerator]::Create()
+$jwtRng.GetBytes($jwtBytes)
+$jwtRng.Dispose()
+[Convert]::ToBase64String($jwtBytes)
 ```
 
-### 3. git에서 제외됐는지 확인
+3. Spring Boot를 실행합니다. 기본 포트는 `8080`입니다.
 
-```powershell
-git check-ignore -v .env
+```bash
+./gradlew bootRun
 ```
-
-`.gitignore:...:.env    .env`처럼 규칙이 출력되면 정상입니다. 아무것도 출력되지 않으면 파일 이름을 다시 확인하세요.
-`git status`에 `.env`가 보이면 **커밋하지 말고** 이름과 `.gitignore`부터 확인합니다.
-
-### 4. 서버 실행
-
-`.env`는 서버를 실행하는 폴더 기준으로 읽습니다. VS Code에서 프로젝트 루트 폴더를 열고 실행하면 됩니다.
 
 ```powershell
 .\gradlew.bat bootRun
 ```
 
-### 선택 설정
+- 영상 분석을 사용하려면 모델을 준비하고 FastAPI 서버를 실행합니다. `PLATE_API_BASE_URL`의 기본값은 `http://127.0.0.1:8000`입니다.
+- `ddl-auto=update` 설정으로 테이블이 생성되면, 샘플 데이터가 필요한 경우 빈 개발용 DB에 샘플 SQL을 한 번 실행합니다. [chagok_sample.sql](src/main/resources/sql/chagok_sample.sql)
 
-| 키 | 기본값 | 설명 |
-|---|---|---|
-| `JWT_EXPIRATION_MS` | `3600000` (1시간) | 토큰 유효 시간(밀리초). 필요하면 `.env`에 `JWT_EXPIRATION_MS=7200000`처럼 추가 |
-
-### 주의
-
-- `.env`의 값을 커밋, 메신저, 이슈 등에 붙여 넣지 않습니다. 이 값을 알면 누구든 관리자 토큰을 만들 수 있습니다.
-- 값이 외부에 노출됐다면 새 값으로 바꾸고 서버를 다시 시작합니다. 기존에 발급된 토큰은 모두 무효가 됩니다.
-- 배포 서버에서는 `.env` 대신 서버의 환경 변수 `JWT_SECRET`으로 넣습니다.
+</details>
