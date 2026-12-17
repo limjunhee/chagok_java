@@ -1,5 +1,6 @@
 package com.example.chagok.register.service;
 
+import com.example.chagok.Parking_record.repository.ParkingRecordRepository;
 import com.example.chagok.admin.model.entity.AdminEntity;
 import com.example.chagok.auth.service.AccessChecker;
 import com.example.chagok.config.jwt.LoginUser;
@@ -30,6 +31,7 @@ public class RegisterService {
 
     private final RegisterRepository registerRepository;
     private final VehicleRepository vehicleRepository;
+    private final ParkingRecordRepository parkingRecordRepository;
     private final EntityManager entityManager;
     private final AccessChecker accessChecker;
 
@@ -106,6 +108,27 @@ public class RegisterService {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "status는 APPROVED 또는 REJECTED만 가능합니다.");
         }
         return RegisterApprovalDto.from(register);
+    }
+
+    // 관리자: 회원-차량 등록 관계(register 행)만 해제합니다.
+    // 차량(vehicle), 주차기록, 결제기록, 회원 정보는 삭제하지 않습니다.
+    // 주차 중(출차 전) 차량은 출차 정산 때 회원 등급 무료 시간이 바뀌므로 해제를 막습니다.
+    @Transactional
+    public void deleteRegister(LoginUser loginUser, Long registerId) {
+        accessChecker.findAdmin(loginUser); // 관리자가 아니면 403, 삭제된 관리자면 401
+        if (registerId == null) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "registerId가 필요합니다.");
+        }
+        RegisterEntity register = registerRepository.findById(registerId)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "차량 등록 정보를 찾을 수 없습니다."));
+        VehicleEntity vehicle = register.getVehicle();
+        if (vehicle.getSeat() != null
+                || !parkingRecordRepository.findOpenRecordsByVehicles(List.of(vehicle.getVehicleId())).isEmpty()) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT,
+                    "현재 주차 중인 차량은 등록을 해제할 수 없습니다. 출차 후 다시 시도해 주세요.");
+        }
+        registerRepository.delete(register);
+        registerRepository.flush();
     }
 
     // 회원 ID의 입력 여부와 회원 존재 여부를 확인합니다.
