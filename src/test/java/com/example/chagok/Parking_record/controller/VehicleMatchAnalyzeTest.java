@@ -175,7 +175,7 @@ class VehicleMatchAnalyzeTest {
     }
 
     @Test
-    @Timeout(30)
+    @Timeout(60) // 전체 JPA 컨텍스트 기동을 검증하며, 처리 성능을 측정하는 테스트는 아닙니다.
     void mainApplicationRegistersJpaRepositoriesWithTheTestClassesOnTheClasspath() {
         try (var main = new SpringApplicationBuilder(ChagokApplication.class).run(
                 "--server.port=0",

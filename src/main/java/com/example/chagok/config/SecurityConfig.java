@@ -134,6 +134,11 @@ public class SecurityConfig {
                                         "/post_member")
                         .permitAll()
 
+                        // 테스트 쿠폰 이벤트: 관리자는 운영, 회원은 참여
+                        .requestMatchers("/api/admin/event", "/api/admin/event/**")
+                        .hasRole("ADMIN")
+                        .requestMatchers("/api/event", "/api/event/**")
+                        .hasRole("MEMBER")
                         // 지점 생성·삭제는 샘플 SQL로 관리합니다.
                         .requestMatchers("/post_branch", "/delete_branch")
                         .denyAll()
