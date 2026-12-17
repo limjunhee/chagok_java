@@ -11,7 +11,6 @@ import com.example.chagok.report.model.dto.WeeklyReportDto;
 import com.example.chagok.report.service.WeeklyReportService;
 
 import lombok.RequiredArgsConstructor;
-import org.springframework.web.bind.annotation.RequestParam;
 
 
 // AI 주간 리포트
@@ -30,7 +29,7 @@ public class ReportController {
 
     // 이번 주 숫자 + AI 요약(관리자의 담당 지점만)
     @GetMapping("/get_weeklyReport")
-    public WeeklyReportDto getWeeklyRepor(@AuthenticationPrincipal LoginUser loginUser) {
+    public WeeklyReportDto getWeeklyReport(@AuthenticationPrincipal LoginUser loginUser) {
         return weeklyReportService.getWeeklyReport(loginUser);
     }
     
