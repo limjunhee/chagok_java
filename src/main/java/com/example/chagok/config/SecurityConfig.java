@@ -151,6 +151,10 @@ public class SecurityConfig {
                                 "/get_registerAll",
                                 "/get_registerPendingCount",
                                 "/patch_registerStatus",
+                                "/delete_register",
+
+                                // 관리자 AI 챗봇 중계 (대화·확인 실행·기록 삭제)
+                                "/chatbot/**",
 
                                 "/post_admin",
                                 "/get_admin",

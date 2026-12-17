@@ -57,6 +57,14 @@ public class RegisterController {
         return registerService.changeStatus(loginUser, registerId, request.status(), request.rejectReason());
     }
 
+    // 관리자: 회원-차량 등록 관계만 해제합니다. 차량·주차기록·결제기록·회원 정보는 그대로 유지 (성공 시 204)
+    @DeleteMapping("/delete_register")
+    public ResponseEntity<Void> deleteRegister(@AuthenticationPrincipal LoginUser loginUser,
+            @RequestParam("registerId") Long registerId) {
+        registerService.deleteRegister(loginUser, registerId);
+        return ResponseEntity.noContent().build();
+    }
+
     // 연결할 회원 ID와 차량 ID를 전달합니다.
     public record CreateRequest(Long memberId, Long vehicleId) {
     }
