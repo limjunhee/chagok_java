@@ -2,6 +2,8 @@ package com.example.chagok.report.service;
 
 import java.net.http.HttpClient;
 import java.time.Duration;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -33,6 +35,8 @@ public class WeeklyReportService {
     private final WeeklyStatsService weeklyStatsService;
     private final RestClient pythonApi;
 
+    private final Map<Long, WeeklyReportDto> savedReports = new ConcurrentHashMap<>(); // 관리자 id → 마지막 요약 (서버를 끄면 사라짐)
+
     // app.plate-api.base-url : 이미 있는 파이썬 주소 설정 그대로 사용
     public WeeklyReportService(WeeklyStatsService weeklyStatsService,
             @Value("${app.plate-api.base-url}") String baseUrl) {
@@ -46,15 +50,25 @@ public class WeeklyReportService {
         this.pythonApi = RestClient.builder().baseUrl(baseUrl).requestFactory(requestFactory).build();
     }
 
-    public WeeklyReportDto getWeeklyReport(LoginUser loginUser) {
+    // refresh: true면 기억해 둔 요약을 쓰지 않고 새로 만든다
+    public WeeklyReportDto getWeeklyReport(LoginUser loginUser, boolean refresh) {
         WeeklyStatsDto stats = weeklyStatsService.getWeeklyStats(loginUser); // 회원이면 여기서 403
+
+        WeeklyReportDto saved = savedReports.get(loginUser.id());
+        if (!refresh && saved != null && canReuse(saved.stats(), stats)) {
+            return saved; // Gemini를 다시 부르지 않음
+        }
 
         try {
             for (int i = 1; i <= MAX_TRIES; i++) {
                 AiReport ai = requestReport(stats);
                 Set<String> unknown = findUnknownNumbers(ai, stats);
                 if (unknown.isEmpty()) {
-                    return new WeeklyReportDto(stats, ai.report(), ai.rules(), null);
+                    WeeklyReportDto result = new WeeklyReportDto(stats, ai.report(), ai.rules(), null);
+                    if (stats.entries().current() + stats.exits().current() > 0) { // "기록이 없습니다"는 기억하지 않음
+                        savedReports.put(loginUser.id(), result);
+                    }
+                    return result;
                 }
                 log.warn("AI 요약에 집계에 없는 숫자가 있음 ({}번째 시도): {}", i, unknown);
             }
@@ -63,6 +77,13 @@ public class WeeklyReportService {
             log.warn("AI 요약 요청 실패: {}", e.getMessage());
             return withoutReport(stats, "AI 요약을 만들지 못했습니다. 잠시 후 다시 시도해 주세요.");
         }
+    }
+
+    // 같은 지점, 같은 주이고 만든 지 1시간이 안 됐으면 다시 쓴다
+    private boolean canReuse(WeeklyStatsDto saved, WeeklyStatsDto now) {
+        return saved.branchName().equals(now.branchName())
+                && saved.from().equals(now.from())
+                && saved.to().isAfter(now.to().minusHours(1));
     }
 
     // 숫자를 Python에 보내고 요약문 받기
