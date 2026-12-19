@@ -42,6 +42,11 @@ public class SseService {
         }
     }
 
+    // 관리자 인증을 거쳐 연결된 모든 탭에 목록 갱신 신호 보내기
+    public void broadcast(String eventName, Object data) {
+        sseEmitterRepository.getAll().keySet().forEach(adminId -> send(adminId, eventName, data));
+    }
+
     private void send(Long adminId, SseEmitter emitter, String eventName, Object data) {
         try {
             // data가 객체면 JSON으로 바뀌어 전송됨

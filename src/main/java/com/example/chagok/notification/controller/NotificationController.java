@@ -24,7 +24,8 @@ public class NotificationController {
     private final NotificationService notificationService;
 
     // 실시간 알림 연결 (응답이 끝나지 않고 계속 열려 있음)
-    // 받는 이벤트: connect(연결 직후 1번), notification(알림 1건)
+    // 받는 이벤트: connect(연결 직후 1번), notification(알림 1건),
+    // parking(주차 현황 변경), push-installations-changed(푸시 대상 목록 변경)
     @GetMapping(value = "/subscribe_notification", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     public SseEmitter subscribe(@AuthenticationPrincipal LoginUser loginUser) {
         return notificationService.subscribe(loginUser);

@@ -20,6 +20,7 @@ import java.util.UUID;
 import java.util.function.Function;
 
 import jakarta.servlet.http.HttpServletResponse;
+import lombok.extern.slf4j.Slf4j;
 
 import org.apache.hc.client5.http.classic.methods.HttpPost;
 import org.apache.hc.client5.http.config.ConnectionConfig;
@@ -61,6 +62,7 @@ import tools.jackson.databind.SerializationFeature;
 import tools.jackson.databind.json.JsonMapper;
 
 @Service
+@Slf4j
 public class VehicleMatchService {
     private static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(3);
     private static final String INVALID_RESPONSE = "차량 매칭 서버의 응답 형식이 올바르지 않습니다.";
@@ -266,6 +268,7 @@ public class VehicleMatchService {
             if (event == null || !event.isObject()) {
                 throw invalidResponse();
             }
+            log.info("자료를 받았습니다");
             JsonNode data = event.path("data");
             if (!data.isObject() || !stream.sessionId.equals(event.path("session_id").asString(""))) {
                 throw invalidResponse();

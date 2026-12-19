@@ -12,6 +12,7 @@ import org.springframework.security.core.authority.SimpleGrantedAuthority;
 import org.springframework.security.core.context.SecurityContext;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.security.web.AuthenticationEntryPoint;
+import org.springframework.security.web.util.matcher.RequestMatcher;
 import org.springframework.web.filter.OncePerRequestFilter;
 import org.springframework.web.util.WebUtils;
 
@@ -31,13 +32,16 @@ public class JwtFilter extends OncePerRequestFilter {
 
     private final JwtProvider jwtProvider;
     private final AuthenticationEntryPoint authenticationEntryPoint;
+    private final RequestMatcher bearerOnlyRequests;
 
     public JwtFilter(
             JwtProvider jwtProvider,
-            AuthenticationEntryPoint authenticationEntryPoint) {
+            AuthenticationEntryPoint authenticationEntryPoint,
+            RequestMatcher bearerOnlyRequests) {
 
         this.jwtProvider = jwtProvider;
         this.authenticationEntryPoint = authenticationEntryPoint;
+        this.bearerOnlyRequests = bearerOnlyRequests;
     }
 
     // 로그인·회원가입은 만료되거나 잘못된 토큰이 붙어도 처리합니다.
@@ -59,7 +63,7 @@ public class JwtFilter extends OncePerRequestFilter {
         // 1. Authorization 헤더와 쿠키 읽기(앱은 헤더, 관리자 웹은 쿠키)
         String authorization =
                 request.getHeader(HttpHeaders.AUTHORIZATION);
-        Cookie cookie = WebUtils.getCookie(request, AuthCookie.NAME);
+        Cookie cookie = bearerOnlyRequests.matches(request) ? null : WebUtils.getCookie(request, AuthCookie.NAME);
 
         // 2. 둘 다 없으면 다음 필터에서 접근 권한을 판단 (토큰 없어도 로그인, 회원가입, 로그아웃은 가능)
         if (authorization == null && cookie == null) {
