@@ -194,7 +194,8 @@ public class SecurityConfig {
                                 "/get_violationRecords",
                                 "/patch_record",
 
-                                "/get_paymentAll")
+                                "/get_paymentAll",
+                                "/post_paymentCancel")
                         .hasRole("ADMIN")   // 관리자 권한
                         .anyRequest().authenticated()) // 그 외 API
 

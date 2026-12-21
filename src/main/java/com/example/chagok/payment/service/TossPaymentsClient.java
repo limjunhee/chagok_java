@@ -12,6 +12,7 @@ import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
 import java.time.ZoneId;
 import java.util.Base64;
+import java.util.Map;
 
 // 토스페이먼츠 결제 승인 API 호출 (시크릿 키는 .env → application.properties)
 @Component
@@ -21,11 +22,13 @@ public class TossPaymentsClient {
 
     private final RestClient restClient;
     private final String confirmUrl;
+    private final String apiUrl;      // 결제 조회·취소 기본 주소
     private final boolean mock;       // 모의 결제 (app.toss.mock)
     private final boolean keyMissing; // .env에 TOSS_SECRET_KEY가 없으면 결제 승인만 막고 서버는 정상 실행
 
     public TossPaymentsClient(@Value("${app.toss.secret-key}") String secretKey,
             @Value("${app.toss.confirm-url:https://api.tosspayments.com/v1/payments/confirm}") String confirmUrl,
+            @Value("${app.toss.api-url:https://api.tosspayments.com/v1/payments}") String apiUrl,
             @Value("${app.toss.mock:true}") boolean mock) {
         // 인증: "시크릿키:" 를 Base64로 인코딩한 Basic 인증 (콜론 뒤 비밀번호는 비움)
         String auth = Base64.getEncoder().encodeToString((secretKey + ":").getBytes(StandardCharsets.UTF_8));
@@ -39,6 +42,7 @@ public class TossPaymentsClient {
                 .defaultHeader(HttpHeaders.AUTHORIZATION, "Basic " + auth)
                 .build();
         this.confirmUrl = confirmUrl;
+        this.apiUrl = apiUrl;
         this.mock = mock;
         this.keyMissing = secretKey == null || secretKey.isBlank();
     }
@@ -75,6 +79,53 @@ public class TossPaymentsClient {
                 });
     }
 
+    // 결제 취소(전액 환불): 성공하면 취소 시각, 토스가 거절하면 TossPaymentException
+    // 네트워크 오류·타임아웃은 그대로 던짐 (서비스에서 취소 요청 표시를 두고 복구 작업이 맞춤)
+    public LocalDateTime cancel(String paymentKey, String orderId, String reason) {
+        if (mock) {
+            return LocalDateTime.now(SEOUL); // 모의 결제: 토스 호출 없이 바로 취소 성공
+        }
+        if (keyMissing) {
+            throw new TossPaymentException("NO_SECRET_KEY", "토스 시크릿 키가 설정되지 않았습니다 (.env의 TOSS_SECRET_KEY)");
+        }
+        return restClient.post()
+                .uri(apiUrl + "/{paymentKey}/cancel", paymentKey)
+                .contentType(MediaType.APPLICATION_JSON)
+                .header("Idempotency-Key", "cancel-" + orderId) // 승인과 다른 멱등키
+                .body(Map.of("cancelReason", reason))
+                .exchange((request, response) -> {
+                    if (response.getStatusCode().is2xxSuccessful()) {
+                        return LocalDateTime.now(SEOUL);
+                    }
+                    if (response.getStatusCode().is4xxClientError()) {
+                        TossError error = response.bodyTo(TossError.class);
+                        throw new TossPaymentException(
+                                error != null ? error.code() : "UNKNOWN",
+                                error != null ? error.message() : "결제 취소 거절");
+                    }
+                    throw new IllegalStateException("토스 서버 오류: " + response.getStatusCode());
+                });
+    }
+
+    // 주문번호로 토스 결제 상태 조회 (복구 작업용). 토스에 없는 주문이면 null
+    public TossPayment findByOrderId(String orderId) {
+        if (mock || keyMissing) {
+            return null; // 모의 결제: 토스 기록이 없음
+        }
+        return restClient.get()
+                .uri(apiUrl + "/orders/{orderId}", orderId)
+                .exchange((request, response) -> {
+                    if (response.getStatusCode().value() == 404) {
+                        return null;
+                    }
+                    if (!response.getStatusCode().is2xxSuccessful()) {
+                        throw new IllegalStateException("토스 결제 조회 실패: " + response.getStatusCode());
+                    }
+                    TossResponse body = response.bodyTo(TossResponse.class);
+                    return new TossPayment(body.paymentKey(), body.status(), toSeoul(body.approvedAt()));
+                });
+    }
+
     // "2026-12-15T16:05:00+09:00" → 서울 시간 LocalDateTime
     private LocalDateTime toSeoul(String approvedAt) {
         if (approvedAt == null) {
@@ -93,6 +144,17 @@ public class TossPaymentsClient {
 
     // 토스 오류 응답 {"code": "...", "message": "..."}
     record TossError(String code, String message) {
+    }
+
+    // 토스에 저장된 결제 상태 (DONE, CANCELED, ABORTED, EXPIRED 등)
+    public record TossPayment(String paymentKey, String status, LocalDateTime approvedAt) {
+        public boolean isDone() {
+            return "DONE".equals(status);
+        }
+
+        public boolean isCanceled() {
+            return "CANCELED".equals(status) || "PARTIAL_CANCELED".equals(status);
+        }
     }
 
     // 서비스에 돌려주는 승인 결과

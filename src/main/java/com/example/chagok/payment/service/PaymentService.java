@@ -147,13 +147,83 @@ public class PaymentService {
                     "결제 결과를 확인하고 있습니다. 잠시 후 결제 내역을 확인해 주세요.");
         }
 
-        // 3단계: DONE 저장 + 주차 기록을 정산 완료로
+        // 3단계: DONE 저장 + 주차 기록 정산 상태 다시 계산
         return transactionTemplate.execute(status -> {
             PaymentEntity done = paymentRepository.findByOrderId(orderId).orElseThrow();
             done.markDone(result.paymentKey(), result.approvedAt());
-            done.getRecord().setPaymentState(PaymentState.PAID);
+            refreshPaymentState(done.getRecord());
             return PaymentDto.from(done);
         });
+    }
+
+    // 관리자: 결제 취소(전액 환불). 담당 지점의 DONE 결제만 (트랜잭션을 일부러 나눔: 토스 호출은 트랜잭션 밖)
+    public PaymentDto cancel(LoginUser loginUser, String orderId, String reason) {
+        AdminEntity admin = accessChecker.findAdmin(loginUser);
+        PaymentEntity payment = paymentRepository.findByOrderId(orderId)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "결제 정보를 찾을 수 없습니다."));
+        if (!payment.getRecord().getBranch().getBranchId().equals(admin.getBranch().getBranchId())) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "담당 지점의 결제만 취소할 수 있습니다.");
+        }
+        if (payment.getStatus() == PaymentStatus.CANCELED) {
+            return PaymentDto.from(payment); // 이미 취소됨 (멱등)
+        }
+        String cancelReason = (reason == null || reason.isBlank()) ? "관리자 취소" : reason.trim();
+
+        // 1단계: 취소 요청 시각 기록 (DONE이고 요청 중이 아닐 때만, 동시에 와도 1을 받는 요청 하나만 진행)
+        Integer changed = transactionTemplate.execute(status -> paymentRepository.markCanceling(orderId, now()));
+        if (changed == null || changed == 0) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "완료된 결제만 취소할 수 있습니다. (이미 취소 처리 중일 수 있어요)");
+        }
+
+        // 2단계: 토스 취소 요청 (DB 트랜잭션 밖)
+        LocalDateTime canceledAt;
+        try {
+            canceledAt = tossPaymentsClient.cancel(payment.getPaymentKey(), orderId, cancelReason);
+        } catch (TossPaymentsClient.TossPaymentException e) {
+            // 토스가 거절함 → 돈은 그대로 결제된 상태이므로 취소 요청 표시만 지움
+            transactionTemplate.execute(status -> paymentRepository.revertCanceling(orderId, now()));
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "결제 취소에 실패했습니다. " + e.getMessage());
+        } catch (RuntimeException e) {
+            // 응답을 못 받음 → 토스에서는 취소됐을 수도 있어서 취소 요청 표시를 두고 복구 작업이 맞춤
+            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,
+                    "취소 결과를 확인하고 있습니다. 잠시 후 결제 내역을 확인해 주세요.");
+        }
+
+        // 3단계: CANCELED 저장 + 주차 기록 정산 상태 다시 계산
+        return transactionTemplate.execute(status -> {
+            PaymentEntity canceled = paymentRepository.findByOrderId(orderId).orElseThrow();
+            canceled.markCanceled(cancelReason, canceledAt);
+            refreshPaymentState(canceled.getRecord());
+            return PaymentDto.from(canceled);
+        });
+    }
+
+    // 복구 작업: 승인 응답을 못 받고 PROCESSING에 멈춘 결제를 토스 결과로 맞춤 (트랜잭션 안에서 호출)
+    public void recoverProcessing(String orderId, TossPaymentsClient.TossPayment toss) {
+        PaymentEntity payment = paymentRepository.findByOrderId(orderId).orElseThrow();
+        if (payment.getStatus() != PaymentStatus.PROCESSING) {
+            return; // 그 사이 다른 요청이 처리함
+        }
+        if (toss != null && toss.isDone()) {
+            payment.markDone(toss.paymentKey(), toss.approvedAt());
+        } else {
+            payment.markFailed("승인 확인 안 됨 (복구 작업)");
+        }
+        refreshPaymentState(payment.getRecord());
+    }
+
+    // 복구 작업: 취소 응답을 못 받고 취소 요청 중으로 멈춘 결제를 토스 결과로 맞춤 (트랜잭션 안에서 호출)
+    public void recoverCanceling(String orderId, TossPaymentsClient.TossPayment toss) {
+        PaymentEntity payment = paymentRepository.findByOrderId(orderId).orElseThrow();
+        if (payment.getStatus() != PaymentStatus.DONE || payment.getCancelRequestedAt() == null) {
+            return;
+        }
+        if (toss != null && toss.isCanceled()) {
+            payment.markCanceled("취소 확인 (복구 작업)", now());
+            refreshPaymentState(payment.getRecord());
+        } else {
+            paymentRepository.revertCanceling(orderId, now()); // 취소가 확인되지 않음 → 결제 완료 그대로
+        }
     }
 
     // 회원: 결제창 실패·취소 (READY일 때만 FAILED로)
@@ -213,6 +283,24 @@ public class PaymentService {
     }
 
     // ---------- 내부에서만 쓰는 메서드 ----------
+
+    // 결제·취소 결과가 바뀐 뒤 주차 기록의 정산 상태를 다시 맞춤
+    // 출차 전: 낸 돈이 있으면 PAID, 없으면 UNPAID (남은 요금은 조회할 때 다시 계산)
+    // 출차 후: 출차 때 확정한 최종 요금(feeAmount)을 다 냈는지로 판단
+    private void refreshPaymentState(ParkingRecordEntity record) {
+        paymentRepository.flush(); // 방금 바꾼 결제 상태를 합계 쿼리에 반영
+        int paid = paymentRepository.sumDoneAmount(record.getRecordId());
+        if (record.getExitTime() == null) {
+            record.setPaymentState(paid > 0 ? PaymentState.PAID : PaymentState.UNPAID);
+            return;
+        }
+        Integer finalFee = record.getFeeAmount();
+        if (finalFee == null || finalFee == 0) {
+            record.setPaymentState(paid > 0 ? PaymentState.PAID : PaymentState.FREE);
+        } else {
+            record.setPaymentState(paid >= finalFee ? PaymentState.PAID : PaymentState.UNPAID);
+        }
+    }
 
     // 요금 계산: 지점 요금 규칙 + 이미 낸 금액을 빼고 낼 금액 계산
     private FeeDto quote(ParkingRecordEntity record, MemberEntity member, LocalDateTime now) {

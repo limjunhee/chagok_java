@@ -38,6 +38,33 @@ public interface PaymentRepository extends JpaRepository<PaymentEntity, Long> {
             """)
     int markProcessing(@Param("orderId") String orderId, @Param("now") LocalDateTime now);
 
+    // 환불 멱등 처리: DONE이고 취소 요청 중이 아닐 때만 취소 요청 시각을 기록 (동시에 두 번 눌러도 하나만 진행)
+    // 상태값을 새로 만들지 않고 컬럼으로 표시: DB의 status 체크 제약을 바꾸지 않아도 됨
+    @Modifying(clearAutomatically = true, flushAutomatically = true)
+    @Query("""
+            update PaymentEntity p
+            set p.cancelRequestedAt = :now,
+                p.updatedAt = :now
+            where p.orderId = :orderId
+              and p.status = com.example.chagok.payment.model.entity.PaymentStatus.DONE
+              and p.cancelRequestedAt is null
+            """)
+    int markCanceling(@Param("orderId") String orderId, @Param("now") LocalDateTime now);
+
+    // 토스가 취소를 거절했거나 취소가 확인되지 않으면 취소 요청 표시를 지움 (결제 완료 그대로)
+    @Modifying(clearAutomatically = true, flushAutomatically = true)
+    @Query("""
+            update PaymentEntity p
+            set p.cancelRequestedAt = null,
+                p.updatedAt = :now
+            where p.orderId = :orderId
+              and p.status = com.example.chagok.payment.model.entity.PaymentStatus.DONE
+            """)
+    int revertCanceling(@Param("orderId") String orderId, @Param("now") LocalDateTime now);
+
+    // 복구용: 취소 요청 후 응답을 못 받고 오래 멈춘 결제
+    List<PaymentEntity> findByStatusAndCancelRequestedAtBefore(PaymentStatus status, LocalDateTime before);
+
     // 이 주차 기록의 가장 최근 완료 결제 (출차할 때 정산 여부·유예 시간 확인)
     Optional<PaymentEntity> findFirstByRecord_RecordIdAndStatusOrderByPaidUntilDesc(
             Long recordId, PaymentStatus status);
