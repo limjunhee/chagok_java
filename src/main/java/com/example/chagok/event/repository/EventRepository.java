@@ -20,5 +20,13 @@ public interface EventRepository {
     // 큐 꺼내기·수량 차감·발급 기록·소진 종료를 하나의 원자적 작업으로 처리합니다.
     Optional<QueueResponse> processNext();
 
+    // FIFO 순서로 신청을 꺼내 쿠폰 한 장을 확보합니다. 확보+발급 수량은 총수량 이하입니다.
+    Optional<WorkItem> reserveNext();
+    void releaseReservation(WorkItem item);
+    boolean awaitReady(WorkItem item, long delayMs) throws InterruptedException;
+    Optional<QueueResponse> processNext(WorkItem item);
+    QueueResponse rollbackPending(long memberId, WorkItem item);
+
     record JoinResult(QueueResponse status, boolean newlyQueued) { }
+    record WorkItem(String eventId, long ticketNumber) { }
 }

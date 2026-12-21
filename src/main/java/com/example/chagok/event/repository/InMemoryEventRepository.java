@@ -3,12 +3,16 @@ package com.example.chagok.event.repository;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.Collection;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 
 import org.springframework.beans.factory.annotation.Qualifier;
@@ -28,9 +32,12 @@ public class InMemoryEventRepository implements EventRepository {
     private final EventProperties properties;
     private final Clock clock;
     private final ReentrantLock lock = new ReentrantLock();
+    private final Condition workChanged = lock.newCondition();
     private final ArrayBlockingQueue<Participation> queue;
     // Map을 포함한 모든 상태는 같은 lock 안에서만 읽고 수정합니다.
     private final Map<Long, Participation> participants = new HashMap<>();
+    // 처리 중인 신청도 외부에는 WAITING으로 유지하여 기존 앱과 API 계약을 유지합니다.
+    private final Map<Long, Participation> processing = new LinkedHashMap<>();
     private EventStatus eventStatus = EventStatus.READY;
     private EventEndReason endReason;
     private String eventId;
@@ -61,6 +68,7 @@ public class InMemoryEventRepository implements EventRepository {
                 return eventSnapshot(); // 중복 시작은 기존 회차를 초기화하지 않습니다.
             }
             queue.clear();
+            processing.clear();
             participants.clear();
             eventId = UUID.randomUUID().toString();
             name = eventName;
@@ -71,7 +79,7 @@ public class InMemoryEventRepository implements EventRepository {
             endReason = null;
             startedAt = clock.instant();
             endedAt = null;
-            revision++;
+            changed();
             return eventSnapshot();
         } finally {
             lock.unlock();
@@ -87,7 +95,7 @@ public class InMemoryEventRepository implements EventRepository {
             }
             if (eventStatus == EventStatus.OPEN) {
                 finish(EventEndReason.MANUAL, clock.instant());
-                revision++;
+                changed();
             }
             return eventSnapshot();
         } finally {
@@ -117,12 +125,12 @@ public class InMemoryEventRepository implements EventRepository {
                 throw new EventOperationException(Reason.NOT_OPEN, "현재 신청할 수 있는 이벤트가 없습니다.");
             }
             Participation entry = new Participation(memberId, nextTicketNumber + 1, clock.instant());
-            if (!queue.offer(entry)) {
+            if (queue.size() + processing.size() >= properties.queueCapacity() || !queue.offer(entry)) {
                 throw new EventOperationException(Reason.QUEUE_FULL, "대기열이 가득 찼습니다. 잠시 후 다시 신청해주세요.");
             }
             nextTicketNumber++;
             participants.put(memberId, entry);
-            revision++;
+            changed();
             return new JoinResult(snapshot(memberId, positions(), eventSnapshot()), true);
         } finally {
             lock.unlock();
@@ -144,9 +152,10 @@ public class InMemoryEventRepository implements EventRepository {
                 throw new EventOperationException(Reason.NOT_WAITING, "현재 대기 중인 신청이 아닙니다.");
             }
             queue.remove(entry);
+            processing.remove(entry.ticketNumber);
             entry.status = QueueStatus.CANCELLED;
             entry.cancelledAt = clock.instant();
-            revision++;
+            changed();
             return snapshot(memberId, positions(), eventSnapshot());
         } finally {
             lock.unlock();
@@ -183,13 +192,94 @@ public class InMemoryEventRepository implements EventRepository {
     public Optional<QueueResponse> processNext() {
         lock.lock();
         try {
-            if (eventStatus != EventStatus.OPEN) {
-                return Optional.empty();
-            }
+            return reserveNext().flatMap(this::processNext);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public Optional<WorkItem> reserveNext() {
+        lock.lock();
+        try {
+            if (eventStatus != EventStatus.OPEN || processing.size() >= properties.workerThreads()
+                    || issuedQuantity + processing.size() >= totalQuantity) return Optional.empty();
             Participation entry = queue.poll();
-            if (entry == null) {
+            if (entry == null) return Optional.empty();
+            processing.put(entry.ticketNumber, entry);
+            changed();
+            return Optional.of(new WorkItem(eventId, entry.ticketNumber));
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public void releaseReservation(WorkItem item) {
+        lock.lock();
+        try {
+            if (!item.eventId().equals(eventId)) return;
+            Participation entry = processing.remove(item.ticketNumber());
+            if (entry == null || entry.status != QueueStatus.WAITING) return;
+            var waiting = new ArrayList<>(queue);
+            waiting.add(entry);
+            waiting.sort(Comparator.comparingLong(value -> value.ticketNumber));
+            queue.clear();
+            queue.addAll(waiting);
+            changed();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public boolean awaitReady(WorkItem item, long delayMs) throws InterruptedException {
+        lock.lockInterruptibly();
+        try {
+            long remaining = TimeUnit.MILLISECONDS.toNanos(delayMs);
+            while (matchesReservation(item) && remaining > 0) {
+                // awaitNanos는 기다리는 동안 lock을 놓습니다. 취소/종료/새 회차도 즉시 반영합니다.
+                remaining = workChanged.awaitNanos(remaining);
+            }
+            return matchesReservation(item);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private boolean matchesReservation(WorkItem item) {
+        Participation reserved = processing.get(item.ticketNumber());
+        return eventStatus == EventStatus.OPEN && eventId.equals(item.eventId())
+                && reserved != null && reserved.status == QueueStatus.WAITING;
+    }
+
+    @Override
+    public QueueResponse rollbackPending(long memberId, WorkItem item) {
+        lock.lock();
+        try {
+            Participation entry = participants.get(memberId);
+            if (item.eventId().equals(eventId) && entry != null && entry.ticketNumber == item.ticketNumber()
+                    && entry.status == QueueStatus.WAITING) {
+                queue.remove(entry);
+                processing.remove(entry.ticketNumber);
+                entry.status = QueueStatus.CANCELLED;
+                entry.cancelledAt = clock.instant();
+                changed();
+            }
+            return snapshot(memberId, positions(), eventSnapshot());
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public Optional<QueueResponse> processNext(WorkItem item) {
+        lock.lock();
+        try {
+            if (!matchesReservation(item)) {
                 return Optional.empty();
             }
+            Participation entry = processing.remove(item.ticketNumber());
             Instant now = clock.instant();
             entry.status = QueueStatus.ISSUED;
             entry.issuedAt = now;
@@ -198,7 +288,7 @@ public class InMemoryEventRepository implements EventRepository {
             if (issuedQuantity == totalQuantity) {
                 finish(EventEndReason.SOLD_OUT, now);
             }
-            revision++;
+            changed();
             return Optional.of(snapshot(entry.memberId, positions(), eventSnapshot()));
         } finally {
             lock.unlock();
@@ -213,13 +303,25 @@ public class InMemoryEventRepository implements EventRepository {
         for (Participation entry : queue) {
             entry.status = terminal;
         }
+        for (Participation entry : processing.values()) {
+            entry.status = terminal;
+        }
         queue.clear();
+        processing.clear();
+    }
+
+    private void changed() {
+        revision++;
+        workChanged.signalAll();
     }
 
     private Map<Long, Integer> positions() {
         Map<Long, Integer> positions = new HashMap<>();
         int position = 1;
-        for (Participation entry : queue) {
+        var pending = new ArrayList<>(processing.values());
+        pending.addAll(queue);
+        pending.sort(Comparator.comparingLong(value -> value.ticketNumber));
+        for (Participation entry : pending) {
             positions.put(entry.memberId, position++);
         }
         return positions;
@@ -227,7 +329,7 @@ public class InMemoryEventRepository implements EventRepository {
 
     private EventResponse eventSnapshot() {
         return new EventResponse(eventId, name, eventStatus, endReason, totalQuantity, issuedQuantity,
-                totalQuantity - issuedQuantity, queue.size(), properties.queueCapacity(), startedAt, endedAt, revision);
+                totalQuantity - issuedQuantity, queue.size() + processing.size(), properties.queueCapacity(), startedAt, endedAt, revision);
     }
 
     private QueueResponse snapshot(long memberId, Map<Long, Integer> positions, EventResponse event) {
