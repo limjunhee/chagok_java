@@ -20,6 +20,7 @@ import org.springframework.security.web.AuthenticationEntryPoint;
 import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.web.access.AccessDeniedHandler;
 import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter;
+import org.springframework.security.web.servlet.util.matcher.PathPatternRequestMatcher;
 import org.springframework.web.cors.CorsConfiguration;
 import org.springframework.web.cors.CorsConfigurationSource;
 import org.springframework.web.cors.UrlBasedCorsConfigurationSource;
@@ -90,9 +91,9 @@ public class SecurityConfig {
             AccessDeniedHandler accessDeniedHandler)
             throws Exception {
 
-        JwtFilter jwtFilter = new JwtFilter(
-                jwtProvider,
-                authenticationEntryPoint);
+        PathPatternRequestMatcher memberPushRequests = PathPatternRequestMatcher.withDefaults()
+                .matcher("/api/me/push-installations/**");
+        JwtFilter jwtFilter = new JwtFilter(jwtProvider, authenticationEntryPoint, memberPushRequests);
 
         http
                 // CORS 설정 적용
@@ -142,6 +143,16 @@ public class SecurityConfig {
                         // 지점 생성·삭제는 샘플 SQL로 관리합니다.
                         .requestMatchers("/post_branch", "/delete_branch")
                         .denyAll()
+
+                        .requestMatchers(memberPushRequests)
+                        .hasRole("MEMBER")
+
+                        .requestMatchers(HttpMethod.POST, "/api/admin/push/test")
+                        .hasRole("ADMIN")
+
+                        // 기기 UUID와 회원 번호가 있는 로컬 테스트 목록도 관리자에게만 공개합니다.
+                        .requestMatchers(HttpMethod.GET, "/api/admin/push/test/targets")
+                        .hasRole("ADMIN")
 
                         .requestMatchers(
                                 "/patch_branch",

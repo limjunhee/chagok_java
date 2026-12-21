@@ -21,6 +21,7 @@ import com.example.chagok.member.model.entity.MemberEntity;
 import com.example.chagok.member.model.entity.MemberGrade;
 import com.example.chagok.member.model.entity.MemberStatus;
 import com.example.chagok.member.repository.MemberRepository;
+import com.example.chagok.notification.service.MemberPushInstallationService;
 
 import lombok.RequiredArgsConstructor;
 
@@ -34,6 +35,7 @@ public class MemberService {
     private final PasswordEncoder passwordEncoder;
     private final AccessChecker accessChecker;
     private final RegisterRepository registerRepository;
+    private final MemberPushInstallationService memberPushInstallationService;
 
     // 25. 회원 추가(회원가입)
     @Transactional
@@ -82,7 +84,7 @@ public class MemberService {
     @Transactional
     public MemberDto updateMember(LoginUser loginUser, Long memberId, MemberUpdateRequest request) {
         accessChecker.checkSelf(loginUser, memberId);
-        MemberEntity member = findMember(memberId);
+        MemberEntity member = findMemberForUpdate(memberId);
 
         // 탈퇴 회원은 수정 불가 (updated_at이 바뀌면 30일 뒤 자동 삭제 기준이 다시 시작되므로)
         if (member.getStatus() == MemberStatus.WITHDRAWN) {
@@ -130,12 +132,15 @@ public class MemberService {
         if (request.grade() == null && request.status() == null) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "grade 또는 status가 필요합니다.");
         }
-        MemberEntity member = findMember(memberId);
+        MemberEntity member = findMemberForUpdate(memberId);
         if (member.getStatus() == MemberStatus.WITHDRAWN) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "탈퇴한 회원은 수정할 수 없습니다.");
         }
         if (request.grade() != null) member.setGrade(request.grade());
         if (request.status() != null) member.setStatus(request.status());
+        if (request.status() == MemberStatus.WITHDRAWN) {
+            memberPushInstallationService.removeMemberInstallations(memberId);
+        }
 
         return MemberDto.entityToDto(memberRepository.saveAndFlush(member));
     }
@@ -147,8 +152,9 @@ public class MemberService {
     public void deleteMember(LoginUser loginUser, Long memberId) {
         // 본인이 본인 계정을 삭제하려는 게 맞는지 검증
         accessChecker.checkSelf(loginUser, memberId);
-        MemberEntity member = findMember(memberId);
+        MemberEntity member = findMemberForUpdate(memberId);
         member.setStatus(MemberStatus.WITHDRAWN); // 이미 탈퇴 상태여도 그대로 WITHDRAWN 유지
+        memberPushInstallationService.removeMemberInstallations(memberId);
     }
 
     // 탈퇴 회원 실제 삭제 (스케줄러에서 호출)
@@ -158,6 +164,7 @@ public class MemberService {
     public int deleteWithdrawnMembers(LocalDateTime cutoff) {
         List<MemberEntity> targets = memberRepository.findAllByStatusAndUpdatedAtBefore(MemberStatus.WITHDRAWN, cutoff);
         for (MemberEntity member : targets) {
+            memberPushInstallationService.removeMemberInstallations(member.getMemberId());
             registerRepository.deleteAll(registerRepository.findAllByMember_MemberId(member.getMemberId()));
         }
         memberRepository.deleteAll(targets);
@@ -170,6 +177,14 @@ public class MemberService {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "memberId가 필요합니다.");
         }
         return memberRepository.findById(memberId)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "회원을 찾을 수 없습니다."));
+    }
+
+    private MemberEntity findMemberForUpdate(Long memberId) {
+        if (memberId == null) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "memberId가 필요합니다.");
+        }
+        return memberRepository.findByMemberIdForUpdate(memberId)
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "회원을 찾을 수 없습니다."));
     }
 
