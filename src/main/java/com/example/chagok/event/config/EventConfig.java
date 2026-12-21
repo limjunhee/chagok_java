@@ -26,16 +26,26 @@ public class EventConfig {
         return Clock.systemUTC();
     }
 
-    // 발급 작업은 한 스레드에서 순서대로 처리합니다.
-    @Bean("eventWorkerScheduler")
-    public ThreadPoolTaskScheduler eventWorkerScheduler() {
-        return scheduler("event-worker-");
+    // 하나의 EventWorker 객체가 확보한 신청들을 이 풀에 배정합니다.
+    @Bean("eventWorkerExecutor")
+    @ConditionalOnMissingBean(name = "eventWorkerExecutor")
+    public ThreadPoolTaskExecutor eventWorkerExecutor(EventProperties properties) {
+        ThreadPoolTaskExecutor executor = new ThreadPoolTaskExecutor();
+        executor.setCorePoolSize(properties.workerThreads());
+        executor.setMaxPoolSize(properties.workerThreads());
+        // 완료되는 작업이 다음 작업을 인계하는 구간을 위한 공간입니다. 실제 회원 큐는 저장소에 있습니다.
+        executor.setQueueCapacity(properties.workerThreads());
+        executor.setThreadNamePrefix("event-worker-");
+        executor.setRejectedExecutionHandler(new ThreadPoolExecutor.AbortPolicy());
+        executor.setWaitForTasksToCompleteOnShutdown(false);
+        executor.setAwaitTerminationSeconds(5);
+        return executor;
     }
 
-    // 순번 집계가 기존 회원 정리·관리자 SSE 스케줄러를 막지 않게 분리합니다.
-    @Bean("eventStreamScheduler")
-    public ThreadPoolTaskScheduler eventStreamScheduler() {
-        return scheduler("event-stream-tick-");
+    // 발급/순번 갱신과 무관한 SSE 연결 유지용 타이머입니다.
+    @Bean("eventHeartbeatScheduler")
+    public ThreadPoolTaskScheduler eventHeartbeatScheduler() {
+        return scheduler("event-heartbeat-");
     }
 
     // 실제 네트워크 전송은 발급 작업 및 순번 집계와 별도로 실행합니다.
