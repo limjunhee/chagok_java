@@ -95,6 +95,20 @@ public class ChatbotService {
         return "admin-" + adminId;
     }
 
+    // 회원에게는 관리자 도구, 대화 기록, 확인 카드 경로를 제공하지 않는다.
+    public ObjectNode memberChat(String message) {
+        if (message == null || message.isBlank() || message.length() > MESSAGE_MAX_LENGTH) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "메시지는 1~1000자로 입력해 주세요.");
+        }
+        // 공개 규정 질문에는 회원 토큰이나 차량 정보가 필요하지 않다.
+        ObjectNode body = jsonMapper.createObjectNode().put("contents", message.strip());
+        JsonNode reply = callPython(null, spec -> spec.post().uri("/chatbot/user")
+                .contentType(MediaType.APPLICATION_JSON).body(body));
+        String answer = reply.path("답변").asString("");
+        if (answer.isBlank()) throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, "챗봇 응답이 비어 있습니다.");
+        return jsonMapper.createObjectNode().put("answer", answer);
+    }
+
     // 1. 질문 전달 → Python 답변 + 확인 카드 등록
     public ObjectNode chat(LoginUser loginUser, String token, String message, MultipartFile image) {
         AdminEntity admin = accessChecker.findAdmin(loginUser);

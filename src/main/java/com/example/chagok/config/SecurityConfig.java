@@ -144,6 +144,8 @@ public class SecurityConfig {
                         .requestMatchers("/post_branch", "/delete_branch")
                         .denyAll()
 
+                        .requestMatchers("/chatbot/user")
+                        .hasRole("MEMBER")
                         .requestMatchers(memberPushRequests)
                         .hasRole("MEMBER")
 
