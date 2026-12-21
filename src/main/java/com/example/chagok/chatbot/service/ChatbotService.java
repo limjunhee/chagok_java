@@ -26,6 +26,7 @@ import java.net.http.HttpClient;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Base64;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -95,13 +96,31 @@ public class ChatbotService {
         return "admin-" + adminId;
     }
 
+    // 회원 챗봇의 이전 대화 한 건 (role: user | assistant). 서버에 저장하지 않고 요청마다 앱이 보낸다.
+    public record Turn(String role, String content) {}
+
+    private static final int HISTORY_MAX_TURNS = 6;      // 질문·답변 3쌍
+    private static final int HISTORY_MAX_LENGTH = 4000;  // 답변 한 건 최대 길이
+
     // 회원에게는 관리자 도구, 대화 기록, 확인 카드 경로를 제공하지 않는다.
-    public ObjectNode memberChat(String message) {
+    // parking: 지점·층·구역별 실시간 주차면 집계 (MemberParkingStatusService). 회원 정보는 들어 있지 않다.
+    public ObjectNode memberChat(String message, List<Turn> history, ArrayNode parking) {
         if (message == null || message.isBlank() || message.length() > MESSAGE_MAX_LENGTH) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "메시지는 1~1000자로 입력해 주세요.");
         }
+        List<Turn> turns = history == null ? List.of() : history;
+        if (turns.size() > HISTORY_MAX_TURNS || turns.stream().anyMatch(turn -> turn == null
+                || !Set.of("user", "assistant").contains(turn.role())
+                || turn.content() == null || turn.content().length() > HISTORY_MAX_LENGTH)) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "이전 대화 형식이 올바르지 않습니다.");
+        }
         // 공개 규정 질문에는 회원 토큰이나 차량 정보가 필요하지 않다.
         ObjectNode body = jsonMapper.createObjectNode().put("contents", message.strip());
+        ArrayNode historyNode = body.putArray("history");
+        for (Turn turn : turns) {
+            historyNode.addObject().put("role", turn.role()).put("content", turn.content());
+        }
+        body.set("parking", parking == null ? jsonMapper.createArrayNode() : parking);
         JsonNode reply = callPython(null, spec -> spec.post().uri("/chatbot/user")
                 .contentType(MediaType.APPLICATION_JSON).body(body));
         String answer = reply.path("답변").asString("");
