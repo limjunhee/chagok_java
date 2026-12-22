@@ -26,7 +26,6 @@ import java.net.http.HttpClient;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Base64;
-import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -96,36 +95,97 @@ public class ChatbotService {
         return "admin-" + adminId;
     }
 
-    // 회원 챗봇의 이전 대화 한 건 (role: user | assistant). 서버에 저장하지 않고 요청마다 앱이 보낸다.
-    public record Turn(String role, String content) {}
+    // ---------- 회원 챗봇 (대화방별 저장) ----------
+    // 대화방 하나 = Python 체크포인트 thread 하나 (member-회원ID-방번호).
+    // 회원 ID는 로그인 정보로만 정하므로, 다른 회원의 방번호를 보내도 그 회원의 대화에는 접근할 수 없다.
+    private static final java.util.regex.Pattern ROOM_ID = java.util.regex.Pattern.compile("[a-z0-9]{1,32}");
+    private static final java.util.regex.Pattern MESSAGE_ID = java.util.regex.Pattern.compile("[A-Za-z0-9_-]{1,100}");
 
-    private static final int HISTORY_MAX_TURNS = 6;      // 질문·답변 3쌍
-    private static final int HISTORY_MAX_LENGTH = 4000;  // 답변 한 건 최대 길이
+    public static String memberThreadId(Long memberId, String roomId) {
+        if (roomId == null || !ROOM_ID.matcher(roomId).matches()) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "대화방 번호가 올바르지 않습니다.");
+        }
+        return "member-" + memberId + "-" + roomId;
+    }
 
-    // 회원에게는 관리자 도구, 대화 기록, 확인 카드 경로를 제공하지 않는다.
-    // parking: 지점·층·구역별 실시간 주차면 집계 (MemberParkingStatusService). 회원 정보는 들어 있지 않다.
-    public ObjectNode memberChat(String message, List<Turn> history, ArrayNode parking) {
+    // 새 채팅의 방번호 (시각 + 임의값, 소문자·숫자)
+    private static String newRoomId() {
+        return Long.toString(System.currentTimeMillis(), 36)
+                + UUID.randomUUID().toString().replace("-", "").substring(0, 6);
+    }
+
+    // 질문 보내기. roomId 가 없으면 새 채팅(새 대화방)으로 저장한다. → { answer, roomId }
+    // parking: 지점·층·구역별 실시간 주차면 집계 (회원 정보 없음)
+    // member : 질문한 회원 본인의 등급·등록 차량·주차 중인 차량의 위치와 지금 요금 (MemberChatContextService)
+    public ObjectNode memberChat(Long memberId, String roomId, String message, ArrayNode parking, ObjectNode member) {
         if (message == null || message.isBlank() || message.length() > MESSAGE_MAX_LENGTH) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "메시지는 1~1000자로 입력해 주세요.");
         }
-        List<Turn> turns = history == null ? List.of() : history;
-        if (turns.size() > HISTORY_MAX_TURNS || turns.stream().anyMatch(turn -> turn == null
-                || !Set.of("user", "assistant").contains(turn.role())
-                || turn.content() == null || turn.content().length() > HISTORY_MAX_LENGTH)) {
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "이전 대화 형식이 올바르지 않습니다.");
-        }
-        // 공개 규정 질문에는 회원 토큰이나 차량 정보가 필요하지 않다.
+        String room = roomId == null || roomId.isBlank() ? newRoomId() : roomId;
+        String threadId = memberThreadId(memberId, room);
         ObjectNode body = jsonMapper.createObjectNode().put("contents", message.strip());
-        ArrayNode historyNode = body.putArray("history");
-        for (Turn turn : turns) {
-            historyNode.addObject().put("role", turn.role()).put("content", turn.content());
-        }
         body.set("parking", parking == null ? jsonMapper.createArrayNode() : parking);
-        JsonNode reply = callPython(null, spec -> spec.post().uri("/chatbot/user")
+        body.set("member", member == null ? jsonMapper.createObjectNode() : member);
+        JsonNode reply = callPython(null, spec -> spec.post()
+                .uri(uri -> uri.path("/chatbot/user").queryParam("thread_id", threadId).build())
                 .contentType(MediaType.APPLICATION_JSON).body(body));
         String answer = reply.path("답변").asString("");
         if (answer.isBlank()) throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, "챗봇 응답이 비어 있습니다.");
-        return jsonMapper.createObjectNode().put("answer", answer);
+        return jsonMapper.createObjectNode().put("answer", answer).put("roomId", room);
+    }
+
+    // 보관함: 내 대화방 목록 (최근 순) → { rooms: [{ roomId, title, lastMessage, questionCount, updatedAt }] }
+    public ObjectNode memberRooms(Long memberId) {
+        JsonNode reply = callPython(null, spec -> spec.get()
+                .uri(uri -> uri.path("/chatbot/user/rooms").queryParam("member_id", memberId).build()));
+        ObjectNode result = jsonMapper.createObjectNode();
+        ArrayNode rooms = result.putArray("rooms");
+        for (JsonNode item : reply.path("대화방목록")) {
+            rooms.addObject()
+                    .put("roomId", item.path("방번호").asString(""))
+                    .put("title", item.path("제목").asString(""))
+                    .put("lastMessage", item.path("마지막메세지").asString(""))
+                    .put("questionCount", item.path("질문수").asInt(0))
+                    .put("updatedAt", item.path("수정시각").asString(""));
+        }
+        return result;
+    }
+
+    // 대화방 하나의 대화 기록 → { roomId, messages: [{ id, role: user|assistant, content }] }
+    // id 는 질문의 아이디로, 질문과 그 답변이 같은 값을 가진다. (질문·답변 한 쌍 삭제에 사용)
+    public ObjectNode memberRoom(Long memberId, String roomId) {
+        String threadId = memberThreadId(memberId, roomId);
+        JsonNode reply = callPython(null, spec -> spec.get()
+                .uri(uri -> uri.path("/chatbot/user").queryParam("thread_id", threadId).build()));
+        ObjectNode result = jsonMapper.createObjectNode().put("roomId", roomId);
+        ArrayNode messages = result.putArray("messages");
+        for (JsonNode item : reply.path("대화목록")) {
+            String content = item.path("내용").asString("");
+            if (content.isBlank()) continue;
+            messages.addObject()
+                    .put("id", item.path("질문아이디").asString(""))
+                    .put("role", "user".equals(item.path("역할").asString("")) ? "user" : "assistant")
+                    .put("content", content);
+        }
+        return result;
+    }
+
+    // 대화방 전체 삭제
+    public void deleteMemberRoom(Long memberId, String roomId) {
+        String threadId = memberThreadId(memberId, roomId);
+        callPython(null, spec -> spec.delete()
+                .uri(uri -> uri.path("/chatbot/user").queryParam("thread_id", threadId).build()));
+    }
+
+    // 특정 질문과 그 답변만 삭제
+    public void deleteMemberMessage(Long memberId, String roomId, String messageId) {
+        String threadId = memberThreadId(memberId, roomId);
+        if (messageId == null || !MESSAGE_ID.matcher(messageId).matches()) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "삭제할 메시지가 올바르지 않습니다.");
+        }
+        callPython(null, spec -> spec.delete()
+                .uri(uri -> uri.path("/chatbot/user/message")
+                        .queryParam("thread_id", threadId).queryParam("message_id", messageId).build()));
     }
 
     // 1. 질문 전달 → Python 답변 + 확인 카드 등록
