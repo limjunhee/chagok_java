@@ -357,7 +357,7 @@ sequenceDiagram
 PostgreSQL을 기반으로 회원·차량·주차장·입출차·결제 데이터를 관리하며,
 pgvector를 활용하여 AI 챗봇의 내부 규정 검색을 지원합니다.
 
-### ![Uploading ERD.png…]()
+
 
 <div align="center">
   <a href="https://github.com/user-attachments/assets/493228ff-60bf-4368-8d66-571c40673ded">
