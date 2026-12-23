@@ -115,7 +115,7 @@
   </tr>
 </table>
 
-<br><img width="637" height="385" alt="층별" src="https://github.com/user-attachments/assets/33a003fa-1c6b-4196-b684-1eb2ef72cb48" />
+<br>
 
 
 ### 회원 앱
