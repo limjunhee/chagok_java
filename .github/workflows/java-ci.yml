@@ -1,0 +1,44 @@
+name: Java CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Java check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+
+      - name: 테스트 및 실행 JAR 빌드
+        run: bash ./gradlew --no-daemon test bootJar
+
+  integration:
+    name: Integration check
+    needs: check
+    uses: ericj706/chagok_deploy/.github/workflows/integration-latest.yml@main
+    with:
+      source_component: spring
+      source_repository: ${{ github.repository }}
+      source_ref: ${{ github.sha }}
+    permissions:
+      contents: read

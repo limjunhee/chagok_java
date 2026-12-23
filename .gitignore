@@ -35,4 +35,6 @@ out/
 
 ### VS Code ###
 .vscode/
+
+## .env JWT 키 ##
 .env
