@@ -22,7 +22,7 @@
 </div>
 
 > [!NOTE]
-> 이 저장소는 **Spring Boot 백엔드**입니다. 팀 전체의 구현 범위는 2026년 12월 23일 기준이며 12월 28일은 예정 종료일입니다. [팀원별 코드](#team) · [실행 방법](#setup)
+> 이 저장소는 **Spring Boot 백엔드**입니다. 팀 전체의 구현 범위는 2026년 12월 23일 기준이며 12월 28일은 예정 종료일입니다. [팀원별 코드](#team)
 
 <details open>
 <summary><b>📌 목차</b></summary>
@@ -30,18 +30,13 @@
 1. [한눈에 보기](#overview)
 2. [서비스 화면](#screens)
 3. [주요 기능](#features)
-4. [시스템 아키텍처](#architecture)
-5. [입차부터 출차까지](#journey)
-6. [핵심 기술 구현](#engineering)
-7. [트러블슈팅](#fixes)
-8. [데이터베이스](#data)
-9. [기술 스택](#stack)
-10. [저장소와 API](#repositories)
-11. [로컬 실행](#setup)
-12. [협업과 일정](#workflow)
-13. [팀 구성과 대표 코드](#team)
-14. [한계와 다음 단계](#next)
-15. [팀 회고](#review)
+4. [입차부터 출차까지](#journey)
+5. [핵심 기술 구현](#engineering)
+6. [시스템 아키텍처](#architecture)
+7. [데이터베이스](#data)
+8. [기술 스택](#stack)
+9. [저장소와 API](#repositories)
+10. [팀 구성과 대표 코드](#team)
 
 </details>
 
@@ -164,34 +159,6 @@ flowchart TB
 | 차량 위치 안내 | 회원이 선택한 등록 차량의 `seatId`에 해당하는 칸을 앱 지도에서 강조합니다. |
 | 정산 | 지점별 요금 정책을 적용하고, 사전 정산 후 더 머문 경우 출차 시 차액을 계산합니다. |
 | 운영 지원 | 챗봇에서 규정과 현황을 조회하고, 주간 보고서에서 전주 같은 기간과 비교합니다. |
-
-<p align="right"><a href="#top">⬆ 맨 위로</a></p>
-
-<a name="architecture"></a>
-
-## 🧱 시스템 아키텍처
-
-<div align="center">
-  <a href="https://github.com/user-attachments/assets/5500fd37-c4bc-4cbc-9a8f-2ec1271559ad">
-    <img src="https://github.com/user-attachments/assets/5500fd37-c4bc-4cbc-9a8f-2ec1271559ad"
-         alt="차곡 시스템 아키텍처"
-         width="100%">
-  </a>
-</div>
-
-<br>
-
-| 구성 요소 | 주요 역할 |
-|---|---|
-| **React · AWS S3** | 관리자 대시보드, 실시간 주차 관제 및 운영 관리 |
-| **Flutter** | 빈자리 조회, 내 차 찾기, 주차 요금 및 푸시 알림 |
-| **Spring Boot · AWS EC2** | JWT 인증, 권한 제어, 입출차 기록 및 주차 업무 처리 |
-| **Python · FastAPI** | 차량·번호판·주차면 인식, AI 챗봇 및 주간 보고서 생성 |
-| **AWS RDS · PostgreSQL** | 회원, 차량, 주차 기록 및 서비스 데이터 관리 |
-| **pgvector** | 내부 규정 임베딩 벡터 저장 및 유사도 검색 |
-| **AWS S3** | 파일 업로드 및 스토리지 관리 |
-| **Firebase Cloud Messaging** | 모바일 기기 푸시 알림 전송 |
-| **Gemini** | RAG 기반 챗봇 답변 및 주간 보고서 생성 지원 |
 
 <p align="right"><a href="#top">⬆ 맨 위로</a></p>
 
@@ -330,23 +297,31 @@ sequenceDiagram
 
 <p align="right"><a href="#top">⬆ 맨 위로</a></p>
 
-<a name="fixes"></a>
+<a name="architecture"></a>
 
-## 🛠️ 트러블슈팅
+## 🧱 시스템 아키텍처
 
-| 문제 | 원인 | 변경한 내용 |
-|---|---|---|
-| 알림 구독 후 다른 화면에서 DB 연결 대기 | 장시간 열리는 SSE 구독이 트랜잭션을 사용하는 로그인 검사를 호출 | 구독 시 JWT 인증 주체와 관리자 역할을 직접 확인하고 저장 목록 조회 시 관리자 정보를 확인 |
-| 로그인 후 사진 업로드만 인증 실패 | 쿠키 인증으로 바뀐 뒤 개별 요청이 `credentials`를 헤더 안에 전달 | `fetch` 최상위 옵션으로 이동하고 브라우저 테스트에서 쿠키 전달 검사 |
-| 개별 주차 기록 조회 범위 누락 | ID로 찾은 기록을 바로 응답으로 변환 | 관리자는 담당 지점, 회원은 등록 차량 관계를 확인한 뒤 반환 |
-| 챗봇이 무료 시간을 두 번 차감할 가능성 | 검색 상위 결과에서 계산 순서 조항 누락 | 제38조를 추가 검색하고 회차 기준을 넘긴 경우 등급별 무료 시간만 차감 |
+<div align="center">
+  <a href="https://github.com/user-attachments/assets/5500fd37-c4bc-4cbc-9a8f-2ec1271559ad">
+    <img src="https://github.com/user-attachments/assets/5500fd37-c4bc-4cbc-9a8f-2ec1271559ad"
+         alt="차곡 시스템 아키텍처"
+         width="100%">
+  </a>
+</div>
 
-<details>
-<summary>주간 보고서에서 근거 없는 숫자를 거르는 방법</summary>
+<br>
 
-모델이 현황 문단을 작성할 때 수치가 빠지거나 지시문이 섞이는 사례가 있었습니다. Spring은 보고서의 숫자를 원본 집계와 대조하고 두 번의 시도 후에도 검증에 실패하면 집계 결과로 대체합니다. 별도 개선 브랜치에서는 현황과 핵심 수치를 코드로 작성하고 조치 제안만 모델에 맡겼습니다. 해당 변경의 배포 여부는 확인 중입니다.
-
-</details>
+| 구성 요소 | 주요 역할 |
+|---|---|
+| **React · AWS S3** | 관리자 대시보드, 실시간 주차 관제 및 운영 관리 |
+| **Flutter** | 빈자리 조회, 내 차 찾기, 주차 요금 및 푸시 알림 |
+| **Spring Boot · AWS EC2** | JWT 인증, 권한 제어, 입출차 기록 및 주차 업무 처리 |
+| **Python · FastAPI** | 차량·번호판·주차면 인식, AI 챗봇 및 주간 보고서 생성 |
+| **AWS RDS · PostgreSQL** | 회원, 차량, 주차 기록 및 서비스 데이터 관리 |
+| **pgvector** | 내부 규정 임베딩 벡터 저장 및 유사도 검색 |
+| **AWS S3** | 파일 업로드 및 스토리지 관리 |
+| **Firebase Cloud Messaging** | 모바일 기기 푸시 알림 전송 |
+| **Gemini** | RAG 기반 챗봇 답변 및 주간 보고서 생성 지원 |
 
 <p align="right"><a href="#top">⬆ 맨 위로</a></p>
 
@@ -410,6 +385,7 @@ pgvector를 활용한 코사인 유사도 검색으로 질문과 관련된
 <p align="right"><a href="#top">⬆ 맨 위로</a></p>
 
 <a name="stack"></a>
+
 ## 🧰 기술 스택
 
 | 분야 | 사용 기술 | 적용 범위 |
@@ -456,120 +432,6 @@ pgvector를 활용한 코사인 유사도 검색으로 질문과 관련된
 
 <p align="right"><a href="#top">⬆ 맨 위로</a></p>
 
-<a name="setup"></a>
-
-## ▶️ 로컬 실행
-
-> [!WARNING]
-> 개발용 PostgreSQL을 별도로 준비하고 Spring의 DB 연결 대상을 먼저 확인하세요. 시작 시 테이블 구조를 갱신합니다. 모델 가중치는 별도로 준비해야 하며 결제 서버의 기본값은 모의 모드입니다.
-
-JDK 21과 PostgreSQL을 준비합니다. 각 명령은 해당 저장소 루트에서 실행합니다. 아래 절차는 설정 파일 기준이며 전체 서비스를 같은 버전으로 기동하는 검증은 남아 있습니다.
-
-<details open>
-<summary><b>Spring Boot · 8080</b></summary>
-
-1. 빈 개발 DB를 만들고 프로세스 환경변수로 `SPRING_DATASOURCE_URL`, `SPRING_DATASOURCE_USERNAME`, `SPRING_DATASOURCE_PASSWORD`를 지정합니다.
-2. 루트의 로컬 `.env`에 `JWT_SECRET`과 `JWT_EXPIRATION_MS`를 설정합니다. 비밀키는 32바이트 이상 난수의 Base64 값으로 준비합니다. 만료 시간 예시는 `3600000`입니다. 비밀값은 저장소에서 제외합니다.
-3. 영상과 챗봇을 사용할 때 `PLATE_API_BASE_URL`, `CHATBOT_API_BASE_URL`을 FastAPI 주소에 맞추고 두 서버에 동일한 `CHATBOT_INTERNAL_KEY`를 지정합니다.
-
-**Windows PowerShell**
-
-```powershell
-.\gradlew.bat bootRun
-```
-
-**macOS / Linux**
-
-```bash
-./gradlew bootRun
-```
-
-초기 테이블이 만들어진 뒤 샘플이 필요하면 빈 개발 DB에만 `src/main/resources/sql/chagok_sample.sql`을 한 번 적용합니다. 테스트와 빌드는 Windows에서 `.\gradlew.bat test bootJar`, macOS와 Linux에서 `./gradlew test bootJar`로 실행합니다.
-
-</details>
-
-<details>
-<summary><b>FastAPI · 8000</b></summary>
-
-Python 3.12를 사용합니다. 사진은 `model/` 아래에 `slot.onnx`, `car_seg.onnx`, `car_obb.onnx`를 둡니다. 영상에는 `yolo26l-seg.onnx`, 번호판에는 `plate/plate_yolo.onnx`, `plate/plate_ocr.onnx`와 문자표가 필요합니다.
-
-챗봇은 `SPRING_API_BASE_URL`, `CHATBOT_INTERNAL_KEY`, `CHATBOT_DB_*`, `DATABASE_URL`, `GEMINI_API_KEY`를 설정하고 pgvector, `rag_chunks` 스키마, 임베딩 모델과 토크나이저를 준비합니다. 규정 데이터 교체는 기동 절차에서 제외합니다.
-
-```powershell
-py -3.12 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\python.exe AppStart.py
-```
-
-```bash
-python3.12 -m venv .venv
-.venv/bin/python -m pip install -r requirements.txt
-.venv/bin/python AppStart.py
-```
-
-</details>
-
-<details>
-<summary><b>React · 5173 / Flutter 회원 앱</b></summary>
-
-웹은 Node.js 24 기준으로 `VITE_API_URL`과 영상 관련 API 주소를 Spring에 맞춥니다.
-
-```bash
-npm ci
-npm run dev
-```
-
-앱은 Flutter 3.50.1 기준입니다. `API_BASE_URL`에 기기에서 접근할 수 있는 Spring 주소를 지정하고 `BRANCH_IDS`를 개발 지점에 맞춥니다.
-
-```powershell
-flutter pub get --enforce-lockfile
-flutter run --dart-define="API_BASE_URL=$env:API_BASE_URL"
-```
-
-```bash
-flutter pub get --enforce-lockfile
-flutter run --dart-define="API_BASE_URL=$API_BASE_URL"
-```
-
-</details>
-
-<p align="right"><a href="#top">⬆ 맨 위로</a></p>
-
-<a name="workflow"></a>
-
-## 🌿 협업과 일정
-
-팀원별 브랜치에서 개발한 뒤 `main`에 병합했습니다. 웹과 앱에는 PR을 통한 병합 기록이 있고 직접 병합도 병행했습니다. GitHub Actions로 저장소별 검사와 통합 검사를 구성했습니다.
-
-<details>
-<summary>팀 개발 계획표</summary>
-
-```mermaid
-gantt
-  title 차곡 팀 일정안
-  dateFormat YYYY-MM-DD
-  axisFormat %m/%d
-  section 기획과 기반
-  사전 기획 :a, 2026-11-24, 2026-11-28
-  영상과 판별 :b, 2026-11-27, 2026-12-11
-  인증과 데이터 :c, 2026-11-30, 2026-12-09
-  웹과 앱 연동 :d, 2026-12-03, 2026-12-07
-  section 고도화
-  배포 환경 :e, 2026-12-07, 2026-12-14
-  AWS 자동화 :f, 2026-12-14, 2026-12-23
-  OCR 개선 :g, 2026-12-17, 1d
-  AI 서비스 :h, 2026-12-17, 2026-12-24
-  결제와 쿠폰 :i, 2026-12-18, 2026-12-23
-  section 검증
-  시연 및 배포 검증 :j, 2026-12-23, 2026-12-26
-```
-
-</details>
-
-[12월 22일 AWS 배포 실행 기록](https://github.com/ericj706/chagok_deploy/actions/runs/51030973866)이 있습니다. 아래에 연결한 개발 브랜치 전체가 이 배포에 포함됐는지는 확인 중입니다.
-
-<p align="right"><a href="#top">⬆ 맨 위로</a></p>
-
 <a name="team"></a>
 
 ## 👥 팀 구성과 대표 코드
@@ -583,31 +445,5 @@ gantt
 | 최정우 | 인증·앱·이벤트·배포 | JWT 연동, 앱 상태, 쿠폰 예약, AWS 배포 | [쿠폰 예약](https://github.com/limjunhee/chagok_java/blob/8297e2db9da47664954db2ccb1f529509168ab7a/src/main/java/com/example/chagok/event/repository/InMemoryEventRepository.java) · [이벤트 상태](https://github.com/ericj706/chagok_flutter/blob/bf2c6c76ee9e8a3b3a07cc8cc8c53b1958c84d50/lib/state/event_controller.dart) · [앱 제어](https://github.com/ericj706/chagok_flutter/blob/bf2c6c76ee9e8a3b3a07cc8cc8c53b1958c84d50/lib/state/app_controller.dart) · [AWS 배포](https://github.com/ericj706/chagok_deploy/blob/main/scripts/aws_deploy.py) |
 
 코드 링크는 협업한 파일을 포함합니다. 분석 시점의 커밋을 기준으로 연결했으며 일부 Python 변경은 기본 브랜치보다 앞서 있습니다.
-
-<p align="right"><a href="#top">⬆ 맨 위로</a></p>
-
-<a name="next"></a>
-
-## 🚧 한계와 다음 단계
-
-| 검증 과제 | 다음 확인 방법 |
-|---|---|
-| 차량 위치와 점유 상태 | 입차, 정차, 자리 이동, 출차를 순서대로 재생하고 주차 기록·차량 위치·주차면 상태가 함께 바뀌는지 대조 |
-| 영상 판정 | 운영 지침과 영상별 정차 시간 차이를 검토하고 가림과 순서 역전이 있는 영상으로 오배정 측정 |
-| 결제와 검색 | 실결제 승인·시간 초과 복구를 별도 시험하고 챗봇 요금 답변을 지점별 정책 계산과 비교 |
-| 통합 검사 | 영상 가중치를 준비하고 Python·Flutter 실패 사례와 통합 검사 중 앱 소스 취득 실패를 동일 버전 조합으로 재검사 |
-
-<p align="right"><a href="#top">⬆ 맨 위로</a></p>
-
-<a name="review"></a>
-
-## 🔄 팀 회고
-
-팀은 직접 병합이 잦았고 자동 검사를 개발 후반에 도입한 점을 개선 과제로 꼽았습니다. 다음 표의 유지·시도 항목은 다음 개발 주기를 위한 제안입니다.
-
-| Keep · 유지할 점 | Problem · 아쉬운 점 | Try · 다음 시도 |
-|---|---|---|
-| 저장소별 자동 검사와 공통 연동 검사 병행 | 직접 병합 과정에서 화면과 서버 변경을 함께 검토하기 어려움 | 작은 PR마다 요청 예시와 응답 검사를 함께 검토 |
-| 실제 영상과 계산 로직을 나누어 확인 | 모델 파일이 없으면 추적 시험이 중단됨 | 모델이 필요 없는 규칙 시험과 실제 가중치 시험을 분리 |
 
 <p align="right"><a href="#top">⬆ 맨 위로</a></p>
