@@ -12,6 +12,8 @@ import java.util.Locale;
 
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.http.HttpStatus;
+import org.springframework.web.server.ResponseStatusException;
 
 import com.example.chagok.auth.service.AccessChecker;
 import com.example.chagok.branch.model.entity.BranchEntity;
@@ -32,13 +34,37 @@ public class WeeklyStatsService {
     private final AccessChecker accessChecker;
     private final EntityManager entityManager;
 
+    // 이번 주: 월요일 00:00 ~ 지금 (대시보드 카드)
     public WeeklyStatsDto getWeeklyStats(LoginUser loginUser) {
+            LocalDateTime now = now();
+            return collect(loginUser, mondayOf(now.toLocalDate()), now);
+    }
+
+    // 끝난 주: 월요일 00:00 ~ 다음 월요일 00:00 (PDF 보고서)
+    public WeeklyStatsDto getWeeklyStats(LoginUser loginUser, LocalDate week) {
+            LocalDateTime from = mondayOf(week);
+            LocalDateTime to = from.plusWeeks(1);
+            if (to.isAfter(now())) {
+                    throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "아직 끝나지 않은 주는 보고서를 만들 수 없습니다.");
+            }
+            return collect(loginUser, from, to);
+    }
+
+    private LocalDateTime now() {
+            return LocalDateTime.now(ZoneId.of("Asia/Seoul")).truncatedTo(ChronoUnit.SECONDS);
+    }
+
+    // 그 날짜가 속한 주의 월요일 00:00
+    private LocalDateTime mondayOf(LocalDate date) {
+            return date.with(DayOfWeek.MONDAY).atStartOfDay();
+    }
+
+    // from 이상 to 미만을 집계하고, 일주일 전 같은 기간과 비교
+    private WeeklyStatsDto collect(LoginUser loginUser, LocalDateTime from, LocalDateTime to) {
         BranchEntity branch = accessChecker.findAdmin(loginUser).getBranch(); // 회원이면 403
         Long branchId = branch.getBranchId();
 
-        // [1] 기간: 이번 주 월요일 00:00 ~ 지금, 지난주도 같은 길이만큼
-        LocalDateTime to = LocalDateTime.now(ZoneId.of("Asia/Seoul")).truncatedTo(ChronoUnit.SECONDS);
-        LocalDateTime from = to.toLocalDate().with(DayOfWeek.MONDAY).atStartOfDay(); // .with(DayOfWeek.MONDAY) -> 그 주의 월요일로 이동
+        // [1] 비교할 기간: 지난주도 같은 길이만큼
         LocalDateTime lastFrom = from.minusWeeks(1); // 지난 주 월요일 00:00
         LocalDateTime lastTo = to.minusWeeks(1);     // 지난 주 같은 요일, 시각(공평한 비교를 위한 시작점 지정)
 
@@ -89,8 +115,7 @@ public class WeeklyStatsService {
         Compare avgPaidFee = Compare.of(averagePaidFee(branchId, from, to), averagePaidFee(branchId, lastFrom, lastTo));
 
         // [6] 미정산 출차, 확인 필요
-        long unpaidExits = count("r.exitTime >= :from and r.exitTime < :to"
-                + " and r.feeAmount is not null and r.paymentState = PaymentState.UNPAID", branchId, from, to);
+        long unpaidExits = countUnpaidExits(branchId, from, to);
         long needsCheck = count("r.entryTime >= :from and r.entryTime < :to"
                 + " and r.status = RecordStatus.NEEDS_CHECK", branchId, from, to);
 
@@ -107,6 +132,12 @@ public class WeeklyStatsService {
                 needsCheck, totalNeedsCheck, oldestNeedsCheck, longParked, oldestLongParked);
     }
 
+    // 정산하지 않고 출차한 차량 수 (보고서의 전주 비교에도 쓴다)
+    long countUnpaidExits(Long branchId, LocalDateTime from, LocalDateTime to) {
+            return count("r.exitTime >= :from and r.exitTime < :to"
+                            + " and r.feeAmount is not null and r.paymentState = PaymentState.UNPAID", branchId, from, to);
+    }
+    
     // 조건에 맞는 주차 기록 개수
     private long count(String condition, Long branchId, LocalDateTime from, LocalDateTime to) {
         return entityManager.createQuery(
