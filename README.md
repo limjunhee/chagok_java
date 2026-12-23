@@ -169,11 +169,11 @@ flowchart TB
 
 <a name="architecture"></a>
 
-## 🧱 ![Uploading 차곡 시스템 아키텍처.png…]() 아키텍처
+## 🧱 시스템 아키텍처
 
 <div align="center">
-  <a href="src="https://github.com/user-attachments/assets/5500fd37-c4bc-4cbc-9a8f-2ec1271559ad">
-    <img src="src="https://github.com/user-attachments/assets/5500fd37-c4bc-4cbc-9a8f-2ec1271559ad"
+  <a href="https://github.com/user-attachments/assets/5500fd37-c4bc-4cbc-9a8f-2ec1271559ad">
+    <img src="https://github.com/user-attachments/assets/5500fd37-c4bc-4cbc-9a8f-2ec1271559ad"
          alt="차곡 시스템 아키텍처"
          width="100%">
   </a>
