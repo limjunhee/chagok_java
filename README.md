@@ -74,36 +74,49 @@
 
 ### 관리자 웹과 영상 분석
 
+### 🖥️ 관리자 웹
+
 <table>
-<tr>
-<td width="50%" align="center" valign="top">
-<!--
-<a href="docs/images/plate-result.webp"><img src="docs/images/plate-result.webp" alt="CctvPage 영상 처리 결과와 저장 상태" width="100%"></a><br>
--->
-<b>번호판 판독과 입차 기록</b><br>번호를 읽은 결과와 저장 여부를 함께 확인합니다.
-</td>
-<td width="50%" align="center" valign="top">
-<!--
-<a href="docs/images/parking-candidates.webp"><img src="docs/images/parking-candidates.webp" alt="분석 이미지와 JSON 요약" width="100%"></a><br>
--->
-<b>주차선 침범 후보</b><br>차량 외곽이 두 면에 걸치거나 선 밖으로 벗어난 경우를 표시합니다.
-</td>
-</tr>
-<tr>
-<td width="50%" align="center" valign="top">
-<!--
-<a href="docs/images/notifications.webp"><img src="docs/images/notifications.webp" alt="확인 필요 목록·알림 종·읽음" width="100%"></a><br>
--->
-<b>확인 필요 알림</b><br>담당 지점에서 확인할 입차 기록을 열고 읽음 처리합니다.
-</td>
-<td width="50%" align="center" valign="top">
-<!--
-<a href="docs/images/weekly-report.webp"><img src="docs/images/weekly-report.webp" alt="집계 비교와 근거 조항" width="100%"></a><br>
--->
-<b>주간 운영 보고서</b><br>전주 같은 기간과 운영 수치를 비교합니다.
-</td>
-</tr>
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <h3>실시간 점유 현황 (층별)</h3>
+      <img src="https://github.com/user-attachments/assets/bb440815-8324-47e7-a69f-079d3819100e" 
+           alt="층별 주차장 점유 현황" 
+           width="100%">
+      <br><br>
+      층별 주차면 점유율과 잔여 주차면을 확인합니다.
+    </td>
+    <td width="50%" align="center" valign="top">
+      <h3>실시간 점유 현황 (주차면별)</h3>
+      <img src="https://github.com/user-attachments/assets/295aaa31-016b-41a2-8f23-73dd4bf40fd0" 
+           alt="구역별 주차면 점유 현황" 
+           width="100%">
+      <br><br>
+      구역별 주차면의 점유 상태와 주차 유형을 확인합니다.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <h3>위반 주차 관리</h3>
+      <img src="https://github.com/user-attachments/assets/a44f1a20-2d76-475f-a76a-7ed5a4d2ba74" 
+           alt="위반 주차 관리 화면" 
+           width="100%">
+      <br><br>
+      위반 의심 차량의 감지 기록과 조치 진행 상태를 확인합니다.
+    </td>
+    <td width="50%" align="center" valign="top">
+      <h3>주차장 현황 대시보드</h3>
+      <img src="https://github.com/user-attachments/assets/e7ceac4e-c56a-4702-a571-0559ebdbbfa2" 
+           alt="주차장 운영 대시보드" 
+           width="100%">
+      <br><br>
+      점유율, 입출차 현황 및 AI 주간 운영 보고서를 확인합니다.
+    </td>
+  </tr>
 </table>
+
+<br><img width="637" height="385" alt="층별" src="https://github.com/user-attachments/assets/33a003fa-1c6b-4196-b684-1eb2ef72cb48" />
+
 
 ### 회원 앱
 
