@@ -118,29 +118,43 @@
 <br>
 
 
-### 회원 앱
+### 📱 회원 앱
 
 <table>
-<tr>
-<td width="33%" align="center" valign="top">
-<!--
-<a href="docs/images/find-car.webp"><img src="docs/images/find-car.webp" alt="앱 차량 선택과 면 강조" width="220"></a><br>
--->
-<b>내 차 찾기</b><br>등록 차량을 선택하면 연결된 주차면을 강조합니다.
-</td>
-<td width="33%" align="center" valign="top">
-<!--
-<a href="docs/images/member-chat.webp"><img src="docs/images/member-chat.webp" alt="회원 질문과 보관함" width="220"></a><br>
--->
-<b>회원 규정 검색</b><br>주차 규정을 묻고 이전 대화를 다시 엽니다.
-</td>
-<td width="33%" align="center" valign="top">
-<!--
-<a href="docs/images/parking-fee.webp"><img src="docs/images/parking-fee.webp" alt="모의 요금·사전 정산 결과" width="220"></a><br>
--->
-<b>사전 정산</b><br>출차 전에 납부할 금액을 확인합니다. 기본 설정은 모의 결제입니다.
-</td>
-</tr>
+  <tr>
+    <td width="25%" align="center" valign="top">
+      <h3>주차 지도</h3>
+      <img src="https://github.com/user-attachments/assets/9cd90f12-2811-4539-8982-8d8adea4a165"
+           alt="주차 지도"
+           width="100%">
+      <br><br>
+      층별 빈자리와 구역별 주차면의 점유 상태를 확인합니다.
+    </td>
+    <td width="25%" align="center" valign="top">
+      <h3>홈 화면</h3>
+      <img src="https://github.com/user-attachments/assets/6aa2c119-803c-4369-b29d-e0608d38c510"
+           alt="회원 홈 화면"
+           width="100%">
+      <br><br>
+      등록 차량의 주차 요금과 멤버십 정보를 확인하고 사전 정산합니다.
+    </td>
+    <td width="25%" align="center" valign="top">
+      <h3>마이페이지</h3>
+      <img src="https://github.com/user-attachments/assets/77ad86da-d497-4a11-92e9-d8726812aea7"
+           alt="마이페이지"
+           width="100%">
+      <br><br>
+      회원 정보와 멤버십 등급을 확인하고 등록 차량을 관리합니다.
+    </td>
+    <td width="25%" align="center" valign="top">
+      <h3>쿠폰 이벤트</h3>
+      <img src="https://github.com/user-attachments/assets/7ccb175d-e35b-4189-9547-c37401359c6f"
+           alt="쿠폰 이벤트"
+           width="100%">
+      <br><br>
+      선착순 쿠폰 이벤트에 참여하고 남은 수량과 신청 상태를 확인합니다.
+    </td>
+  </tr>
 </table>
 
 <p align="right"><a href="#top">⬆ 맨 위로</a></p>
