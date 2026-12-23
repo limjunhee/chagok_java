@@ -144,6 +144,9 @@ public class SecurityConfig {
                         .requestMatchers("/post_branch", "/delete_branch")
                         .denyAll()
 
+                        // 회원 챗봇 (질문·보관함·대화방 조회/삭제). 아래 관리자용 "/chatbot/**" 보다 먼저 둔다.
+                        .requestMatchers("/chatbot/user", "/chatbot/user/**")
+                        .hasRole("MEMBER")
                         .requestMatchers(memberPushRequests)
                         .hasRole("MEMBER")
 
@@ -194,7 +197,8 @@ public class SecurityConfig {
                                 "/get_violationRecords",
                                 "/patch_record",
 
-                                "/get_paymentAll")
+                                "/get_paymentAll",
+                                "/post_paymentCancel")
                         .hasRole("ADMIN")   // 관리자 권한
                         .anyRequest().authenticated()) // 그 외 API
 

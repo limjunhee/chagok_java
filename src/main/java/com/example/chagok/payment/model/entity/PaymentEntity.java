@@ -64,6 +64,12 @@ public class PaymentEntity extends BaseTime {
     @Column(name = "fail_reason", length = 500)
     private String failReason;
 
+    @Column(name = "cancel_requested_at")
+    private LocalDateTime cancelRequestedAt; // 토스에 취소 요청 중이면 요청 시각 (DONE 상태 그대로, 돈은 아직 환불 전)
+
+    @Column(name = "canceled_at")
+    private LocalDateTime canceledAt; // 취소(환불) 시각
+
     @CreatedDate
     @Column(name = "created_at", nullable = false, updatable = false)
     private LocalDateTime createdAt;
@@ -83,9 +89,11 @@ public class PaymentEntity extends BaseTime {
     }
 
     // 결제 후 취소(환불)
-    public void markCanceled(String reason) {
+    public void markCanceled(String reason, LocalDateTime canceledAt) {
         this.status = PaymentStatus.CANCELED;
         this.failReason = reason;
+        this.canceledAt = canceledAt;
+        this.cancelRequestedAt = null;
     }
 
     public boolean isDone() {

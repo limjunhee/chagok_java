@@ -75,6 +75,14 @@ public class PaymentController {
         return paymentService.getBranchPayments(loginUser, date);
     }
 
+    // 관리자: 결제 취소(전액 환불) - 담당 지점의 완료된 결제만
+    // 같은 orderId로 다시 와도 한 번만 처리하고, 이미 취소됐으면 저장된 결과를 돌려줍니다 (멱등).
+    @PostMapping("/post_paymentCancel")
+    public PaymentDto postPaymentCancel(@AuthenticationPrincipal LoginUser loginUser,
+            @RequestBody CancelRequest request) {
+        return paymentService.cancel(loginUser, request.orderId(), request.reason());
+    }
+
     // 결제 준비 요청 본문
     public record ReadyRequest(Long recordId) {
     }
@@ -85,5 +93,9 @@ public class PaymentController {
 
     // 결제 실패 요청 본문 (토스 실패 콜백의 code, message)
     public record FailRequest(String orderId, String code, String message) {
+    }
+
+    // 결제 취소 요청 본문 (reason이 없으면 관리자 취소)
+    public record CancelRequest(String orderId, String reason) {
     }
 }
