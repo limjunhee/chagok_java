@@ -186,6 +186,12 @@ public class SecurityConfig {
 
                                 "/api/plate/entry",
                                 "/api/plate/exit",
+                                "/api/plate/entry/recognize",
+                                "/api/plate/exit/recognize",
+                                "/api/plate/entry/save",
+                                "/api/plate/exit/save",
+                                "/api/plate/entry/stream",
+                                "/api/plate/exit/stream",
                                 "/api/vehicle-match/analyze",
                                 "/api/vehicle-match/analyze/stream",
                                 "/api/vehicle-match/*/scan",
