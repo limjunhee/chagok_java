@@ -1,15 +1,14 @@
 <a name="top"></a>
 <div align="center">
 
+<h1>차곡 · CHAGOK</h1>
+<h3>AI 영상 인식 기반 주차장 통합 관리 플랫폼</h3>
+<p>관리자는 번호판 판독이 불확실한 입차 건을 확인하고, 방문객은 앱에서 빈자리와 내 차 위치를 찾습니다.</p>
 <a href="https://github.com/user-attachments/assets/a5844ea0-3854-4d57-930f-d07f9d96cff4">
   <img src="https://github.com/user-attachments/assets/a5844ea0-3854-4d57-930f-d07f9d96cff4"
        alt="차곡 CHAGOK 대표 이미지"
        width="100%">
 </a>
-
-<h1>차곡 · CHAGOK</h1>
-<h3>AI 영상 인식 기반 주차장 통합 관리 플랫폼</h3>
-<p>관리자는 번호판 판독이 불확실한 입차 건을 확인하고, 방문객은 앱에서 빈자리와 내 차 위치를 찾습니다.</p>
 
 <a href="https://github.com/limjunhee/chagok_java"><img alt="Backend Spring" src="https://img.shields.io/badge/Backend-Spring-29233F?style=flat-square"></a>
 <a href="https://github.com/jaeui777/main_project_react"><img alt="Admin React" src="https://img.shields.io/badge/Admin-React-2464CF?style=flat-square"></a>
