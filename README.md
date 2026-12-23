@@ -1,9 +1,11 @@
 <a name="top"></a>
 <div align="center">
 
-<!--
-<a href="docs/images/overview.webp"><img src="docs/images/overview.webp" alt="대시보드와 앱 주차 지도 나란히" width="100%"></a><br>
--->
+<a href="https://github.com/user-attachments/assets/a5844ea0-3854-4d57-930f-d07f9d96cff4">
+  <img src="https://github.com/user-attachments/assets/a5844ea0-3854-4d57-930f-d07f9d96cff4"
+       alt="차곡 CHAGOK 대표 이미지"
+       width="100%">
+</a>
 
 <h1>차곡 · CHAGOK</h1>
 <h3>AI 영상 인식 기반 주차장 통합 관리 플랫폼</h3>
