@@ -3,7 +3,7 @@
 
 <h1>차곡 · CHAGOK</h1>
 <h3>AI 영상 인식 기반 주차장 통합 관리 플랫폼</h3>
-<p>관리자는 번호판 판독이 불확실한 입차 건을 확인하고, 방문객은 앱에서 빈자리와 내 차 위치를 찾습니다.</p>
+<p>관리자는 주차장 현황과 차량 입출차를 실시간으로 관리하고, 방문객은 앱에서 빈자리 조회부터 차량 위치 확인, 요금 정산까지 이용할 수 있습니다.</p>
 <a href="https://github.com/user-attachments/assets/a5844ea0-3854-4d57-930f-d07f9d96cff4">
   <img src="https://github.com/user-attachments/assets/a5844ea0-3854-4d57-930f-d07f9d96cff4"
        alt="차곡 CHAGOK 대표 이미지"
