@@ -171,25 +171,27 @@ flowchart TB
 
 ## 🧱 시스템 아키텍처
 
-```mermaid
-flowchart LR
-  R[React 관리자] -->|쿠키 REST| J[Spring Boot]
-  F[Flutter 회원] -->|Bearer REST| J
-  J -->|JPA| DB[(PostgreSQL 업무)]
-  J -->|JSON 또는 multipart| P[FastAPI]
-  P -->|분석 JSON 또는 NDJSON| J
-  P --> CV[ONNX Runtime 및 YOLO]
-  P -->|관리자 도구 조회| J
-  P --> V[(PostgreSQL pgvector 및 체크포인트)]
-  P --> G[Gemini]
-  J -->|관리자 알림 SSE| R
-  J -->|이벤트 SSE| F
-  J -->|모의 모드 해제 시| T[Toss Payments]
-  F -->|지원 환경 위젯| T
-  J --> FC[Firebase Admin]
-```
+<div align="center">
+  <a href="이미지URL">
+    <img src="이미지URL"
+         alt="차곡 시스템 아키텍처"
+         width="100%">
+  </a>
+</div>
 
-React는 관리자 인증 쿠키를, Flutter는 회원의 Bearer 토큰을 보냅니다. Spring은 업무 데이터 저장과 접근 검사를 담당하고 FastAPI는 영상 분석 결과와 챗봇 응답을 반환합니다. 그림의 두 PostgreSQL 영역은 데이터의 용도를 구분해 표시했습니다.
+<br>
+
+| 구성 요소 | 주요 역할 |
+|---|---|
+| **React · AWS S3** | 관리자 대시보드, 실시간 주차 관제 및 운영 관리 |
+| **Flutter** | 빈자리 조회, 내 차 찾기, 주차 요금 및 푸시 알림 |
+| **Spring Boot · AWS EC2** | JWT 인증, 권한 제어, 입출차 기록 및 주차 업무 처리 |
+| **Python · FastAPI** | 차량·번호판·주차면 인식, AI 챗봇 및 주간 보고서 생성 |
+| **AWS RDS · PostgreSQL** | 회원, 차량, 주차 기록 및 서비스 데이터 관리 |
+| **pgvector** | 내부 규정 임베딩 벡터 저장 및 유사도 검색 |
+| **AWS S3** | 파일 업로드 및 스토리지 관리 |
+| **Firebase Cloud Messaging** | 모바일 기기 푸시 알림 전송 |
+| **Gemini** | RAG 기반 챗봇 답변 및 주간 보고서 생성 지원 |
 
 <p align="right"><a href="#top">⬆ 맨 위로</a></p>
 
@@ -352,44 +354,62 @@ sequenceDiagram
 
 ## 🗄️ 데이터베이스
 
-업무 데이터는 PostgreSQL의 **JPA 매핑 13개**로 관리합니다. 회원과 차량은 등록 이력으로 연결하고, 주차 기록은 방문 단위로 관리합니다. 차량의 현재 위치와 방문 당시의 위치를 별도로 저장합니다.
+PostgreSQL을 기반으로 회원·차량·주차장·입출차·결제 데이터를 관리하며,
+pgvector를 활용하여 AI 챗봇의 내부 규정 검색을 지원합니다.
 
-```mermaid
-erDiagram
-  branch ||--o{ admin : manages
-  branch ||--o{ parking_floor : contains
-  parking_floor ||--o{ parking_zone : contains
-  parking_zone ||--o{ parking_seat : contains
-  parking_seat o|--o{ vehicle : locates
-  member ||--o{ register : requests
-  vehicle ||--o{ register : registered
-  admin ||..o{ notification : receives
-  member ||..o{ push_installation : installs
-```
+### ERD
+
+<div align="center">
+  <a href="이미지URL">
+    <img src="이미지URL"
+         alt="차곡 데이터베이스 ERD"
+         width="100%">
+  </a>
+</div>
+
+<br>
+
+### 주요 테이블 구성
+
+| 도메인 | 테이블 | 주요 역할 |
+|---|---|---|
+| 👤 회원 및 관리자 | `member` `admin` | 회원 정보 및 관리자 계정 관리 |
+| 🏢 주차장 시설 | `branch` `parking_floor` `parking_zone` `parking_seat` | 지점·층·구역·주차면 계층 구조 및 점유 상태 관리 |
+| 🚗 차량 관리 | `vehicle` `register` | 차량 정보 및 회원별 차량 등록 이력 관리 |
+| 📋 입출차 관리 | `parking_record` | 차량 입출차 시각, 주차 위치 및 처리 상태 관리 |
+| 💳 요금 및 결제 | `fee_policy` `payment` | 지점별 요금 정책 및 결제 내역 관리 |
+| 🔔 알림 관리 | `notification` `push_installation` | 관리자 알림 및 모바일 푸시 기기 관리 |
+
+### 데이터베이스 설계 특징
+
+- **주차장 계층 구조** — 지점 → 층 → 구역 → 주차면으로 구성하여 지점별 시설과 점유 현황을 관리합니다.
+- **회원·차량 관계 분리** — `register` 중간 테이블을 통해 회원과 차량의 다대다 관계 및 등록 상태를 관리합니다.
+- **주차 기록 분리** — 차량의 현재 주차 위치와 방문별 입출차 기록을 구분하여 관리합니다.
+- **요금 정책 분리** — 지점별 무료 시간, 단위 요금, 일 최대 요금을 별도 정책으로 관리합니다.
 
 <details>
-<summary>주차 기록·요금·결제 관계와 AI 데이터</summary>
+<summary><b>🤖 AI 챗봇 및 벡터 데이터베이스</b></summary>
 
-```mermaid
-erDiagram
-  branch ||--o| fee_policy : sets
-  branch ||--o{ parking_record : records
-  vehicle ||--o{ parking_record : visits
-  parking_seat o|--o{ parking_record : assigned
-  parking_record ||--o{ payment : settles
-  member ||--o{ payment : pays
-```
+<br>
 
-규정 검색은 `rag_chunks`, 보고서 근거 검색은 `report_rules`를 사용합니다. LangGraph의 체크포인트 관리 테이블 4개는 업무 테이블 수에서 제외했습니다.
+| 테이블 | 주요 역할 |
+|---|---|
+| `rag_chunks` | 내부 운영 규정 원문 조각 및 임베딩 벡터 저장 |
+| `report_rules` | AI 주간 보고서 생성에 필요한 근거 문서 저장 |
+| `checkpoints` | LangGraph 대화 및 실행 상태 저장 |
+| `checkpoint_blobs` | 체크포인트의 채널별 데이터 저장 |
+| `checkpoint_writes` | 그래프 실행 과정의 중간 쓰기 데이터 저장 |
+| `checkpoint_migrations` | 체크포인트 테이블의 스키마 변경 이력 관리 |
+
+pgvector를 활용한 코사인 유사도 검색으로 질문과 관련된
+내부 규정을 검색하며, LangGraph의 PostgresSaver를 통해
+대화 상태를 저장하고 복원합니다.
 
 </details>
-
-실선은 JPA 연관 매핑, 점선은 ID를 통한 논리적 연결입니다. 운영 DB의 물리적 외래 키 구성은 별도로 확인해야 합니다.
 
 <p align="right"><a href="#top">⬆ 맨 위로</a></p>
 
 <a name="stack"></a>
-
 ## 🧰 기술 스택
 
 | 분야 | 사용 기술 | 적용 범위 |
