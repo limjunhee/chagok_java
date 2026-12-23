@@ -1,5 +1,8 @@
 package com.example.chagok.report.service;
 
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+
 import java.net.http.HttpClient;
 import java.time.Duration;
 import java.util.Map;
@@ -35,7 +38,10 @@ public class WeeklyReportService {
     private final WeeklyStatsService weeklyStatsService;
     private final RestClient pythonApi;
 
-    private final Map<Long, WeeklyReportDto> savedReports = new ConcurrentHashMap<>(); // 관리자 id → 마지막 요약 (서버를 끄면 사라짐)
+    // 관리자와 주(월요일)마다 하나씩 기억
+    private record SavedKey(Long adminId, LocalDateTime from) { }
+
+    private final Map<SavedKey, WeeklyReportDto> savedReports = new ConcurrentHashMap<>(); // 마지막 요약 (서버를 끄면 사라짐)
 
     // app.plate-api.base-url : 이미 있는 파이썬 주소 설정 그대로 사용
     public WeeklyReportService(WeeklyStatsService weeklyStatsService,
@@ -50,12 +56,18 @@ public class WeeklyReportService {
         this.pythonApi = RestClient.builder().baseUrl(baseUrl).requestFactory(requestFactory).build();
     }
 
+    // week: 끝난 주의 날짜 (null이면 이번 주)
     // refresh: true면 기억해 둔 요약을 쓰지 않고 새로 만든다
-    public WeeklyReportDto getWeeklyReport(LoginUser loginUser, boolean refresh) {
-        WeeklyStatsDto stats = weeklyStatsService.getWeeklyStats(loginUser); // 회원이면 여기서 403
+    public WeeklyReportDto getWeeklyReport(LoginUser loginUser, LocalDate week, boolean refresh) {
+        WeeklyStatsDto stats = week == null
+                ? weeklyStatsService.getWeeklyStats(loginUser) // 회원이면 여기서 403
+                : weeklyStatsService.getWeeklyStats(loginUser, week);
 
-        WeeklyReportDto saved = savedReports.get(loginUser.id());
-        if (!refresh && saved != null && canReuse(saved.stats(), stats)) {
+        SavedKey key = new SavedKey(loginUser.id(), stats.from());
+        WeeklyReportDto saved = savedReports.get(key);
+        boolean reusable = saved != null
+                && (week == null ? canReuse(saved.stats(), stats) : saved.stats().equals(stats)); // 끝난 주는 숫자가 그대로일 때만
+        if (!refresh && reusable) {
             return saved; // Gemini를 다시 부르지 않음
         }
 
@@ -66,7 +78,7 @@ public class WeeklyReportService {
                 if (unknown.isEmpty()) {
                     WeeklyReportDto result = new WeeklyReportDto(stats, ai.report(), ai.rules(), null);
                     if (stats.entries().current() + stats.exits().current() > 0) { // "기록이 없습니다"는 기억하지 않음
-                        savedReports.put(loginUser.id(), result);
+                        savedReports.put(key, result);
                     }
                     return result;
                 }
