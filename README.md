@@ -22,9 +22,8 @@
 
 | 관리자 웹 | 고객 앱 |
 | :---: | :---: |
-| <br><br><!-- <img width="953" height="470" alt="image" src="https://github.com/user-attachments/assets/239e4580-7985-43c4-bb6b-624b5fd5dd7b" />
- --><br><br> | <br><br><!-- <img width="545" height="269" alt="image" src="https://github.com/user-attachments/assets/d8b613b7-92da-4159-8298-b458b4c9a32b" />
- --><br><br> |
+| <br><br><!-- <img width="953" height="470" alt="image" src="https://github.com/user-attachments/assets/239e4580-7985-43c4-bb6b-624b5fd5dd7b" />--><br><br> |
+<br><br><!-- <img width="545" height="269" alt="image" src="https://github.com/user-attachments/assets/d8b613b7-92da-4159-8298-b458b4c9a32b" />--><br><br> |
 | 지점·층별 점유 현황 · 입출차 관제 | 주차 지도 · 내 차 찾기 |
 
 ## 관련 저장소
