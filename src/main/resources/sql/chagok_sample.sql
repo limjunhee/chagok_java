@@ -2,6 +2,7 @@
 -- PostgreSQL용 주차장 샘플 데이터
 -- JPA 엔티티로 테이블을 생성한 빈 개발용 DB에서 한 번 실행하세요.
 -- 데이터 입력 후 9개 테이블의 ID 시퀀스를 다음 사용 가능한 값으로 설정합니다.
+-- 입출차 기록과 결제 내역(2026-12-01 ~ 2027-01-31)은 파일 맨 아래에서 만듭니다.
 -- 기본 키를 명시하므로 빈 테스트 DB에서 한 번 실행하는 것을 전제로 합니다.
 -- 운영 시간 컬럼은 open_time, close_time으로 나누어 사용합니다.
 -- Vehicle.seat_id에는 차량의 현재 주차면을 저장합니다.
@@ -46,7 +47,7 @@ INSERT INTO parking_zone (zone_id, floor_id, zone_name, is_active, description, 
 
 -- Parking_seat (42 rows)
 INSERT INTO parking_seat (seat_id, zone_id, seat_no, seat_type, is_active, occupancy_status, last_detected_at, updated_at) VALUES
-    (1, 1, 'A-01', 'NORMAL', TRUE, 'OCCUPIED', '2026-11-26 15:00:00', '2026-11-26 15:00:00'),
+    (1, 1, 'A-01', 'NORMAL', TRUE, 'EMPTY', '2026-11-26 15:00:00', '2026-11-26 15:00:00'),
     (2, 1, 'A-02', 'NORMAL', TRUE, 'EMPTY', '2026-11-26 15:00:00', '2026-11-26 15:00:00'),
     (3, 1, 'A-03', 'NORMAL', TRUE, 'EMPTY', '2026-11-26 15:00:00', '2026-11-26 15:00:00'),
     (4, 2, 'B-01', 'EV', TRUE, 'EMPTY', '2026-11-26 15:00:00', '2026-11-26 15:00:00'),
@@ -89,9 +90,9 @@ INSERT INTO parking_seat (seat_id, zone_id, seat_no, seat_type, is_active, occup
     (41, 14, 'B-02', 'EV', TRUE, 'UNKNOWN', NULL, '2026-11-20 09:00:00'),
     (42, 14, 'B-03', 'EV', TRUE, 'UNKNOWN', NULL, '2026-11-20 09:00:00');
 
--- Vehicle (30 rows)
+-- Vehicle (35 rows): 1·7·8번은 번호판 인식 시연 영상에 나오는 차라 주차 기록을 만들지 않고, 33~35번이 그 기록을 대신 가진다
 INSERT INTO vehicle (vehicle_id, plate_number, vehicle_size, vehicle_type, updated_at, seat_id) VALUES
-    (1, '12가 3456', '소', 'NORMAL', '2026-11-26 14:10:00', 1),
+    (1, '12가 3456', '소', 'NORMAL', '2026-11-26 14:10:00', NULL),
     (2, '13나 3529', '중', 'EV', '2026-11-26 14:10:00', 10),
     (3, '14다 3602', '대', 'NORMAL', '2026-11-26 14:10:00', 14),
     (4, '15라 3675', '소', 'NORMAL', '2026-11-26 14:10:00', 19),
@@ -122,9 +123,12 @@ INSERT INTO vehicle (vehicle_id, plate_number, vehicle_size, vehicle_type, updat
     (29, '40자 5500', '중', 'EV', '2026-11-20 09:00:00', NULL),
     (30, '41하 5573', '대', 'NORMAL', '2026-11-20 09:00:00', NULL),
     (31, '34바 5678', '중', 'NORMAL', '2026-11-20 09:00:00', NULL),
-    (32, '78나 9012', '소', 'NORMAL', '2026-11-20 09:00:00', NULL);
+    (32, '78나 9012', '소', 'NORMAL', '2026-11-20 09:00:00', NULL),
+    (33, '42가 5646', '소', 'NORMAL', '2026-11-20 09:00:00', NULL),
+    (34, '43나 5719', '소', 'NORMAL', '2026-11-20 09:00:00', NULL),
+    (35, '44다 5792', '중', 'NORMAL', '2026-11-20 09:00:00', NULL);
 
--- Member (16 rows)
+-- Member (29 rows)
 INSERT INTO member (member_id, login_id, password, name, phone, grade, status, updated_at) VALUES
     (2, 'user01', '$2a$10$S.eqw2.jlqXeT8dlUIxAXeQLGOLIM8eev2426L5zFsDfbSX8BYdIy', '김민수', '010-0000-0001', 'VIP', 'ACTIVE', '2026-11-20 09:00:00'),
     (3, 'user02', '$2a$10$S.eqw2.jlqXeT8dlUIxAXeQLGOLIM8eev2426L5zFsDfbSX8BYdIy', '이서연', '010-0000-0002', 'NORMAL', 'ACTIVE', '2026-11-20 09:00:00'),
@@ -141,9 +145,22 @@ INSERT INTO member (member_id, login_id, password, name, phone, grade, status, u
     (14, 'user13', '$2a$10$S.eqw2.jlqXeT8dlUIxAXeQLGOLIM8eev2426L5zFsDfbSX8BYdIy', '신예린', '010-0000-0013', 'NORMAL', 'ACTIVE', '2026-11-20 09:00:00'),
     (15, 'user14', '$2a$10$S.eqw2.jlqXeT8dlUIxAXeQLGOLIM8eev2426L5zFsDfbSX8BYdIy', '장시우', '010-0000-0014', 'NORMAL', 'ACTIVE', '2026-11-20 09:00:00'),
     (16, 'user15', '$2a$10$S.eqw2.jlqXeT8dlUIxAXeQLGOLIM8eev2426L5zFsDfbSX8BYdIy', '문채원', '010-0000-0015', 'NORMAL', 'ACTIVE', '2026-11-20 09:00:00'),
-    (17, 'user16', '$2a$10$S.eqw2.jlqXeT8dlUIxAXeQLGOLIM8eev2426L5zFsDfbSX8BYdIy', '서준호', '010-0000-0016', 'VIP', 'DORMANT', '2026-11-20 09:00:00');
+    (17, 'user16', '$2a$10$S.eqw2.jlqXeT8dlUIxAXeQLGOLIM8eev2426L5zFsDfbSX8BYdIy', '서준호', '010-0000-0016', 'VIP', 'DORMANT', '2026-11-20 09:00:00'),
+    (18, 'user17', '$2a$10$S.eqw2.jlqXeT8dlUIxAXeQLGOLIM8eev2426L5zFsDfbSX8BYdIy', '권나연', '010-0000-0017', 'VIP', 'ACTIVE', '2026-11-20 09:00:00'),
+    (19, 'user18', '$2a$10$S.eqw2.jlqXeT8dlUIxAXeQLGOLIM8eev2426L5zFsDfbSX8BYdIy', '송민재', '010-0000-0018', 'NORMAL', 'ACTIVE', '2026-11-20 09:00:00'),
+    (20, 'user19', '$2a$10$S.eqw2.jlqXeT8dlUIxAXeQLGOLIM8eev2426L5zFsDfbSX8BYdIy', '류하은', '010-0000-0019', 'NORMAL', 'ACTIVE', '2026-11-20 09:00:00'),
+    (21, 'user20', '$2a$10$S.eqw2.jlqXeT8dlUIxAXeQLGOLIM8eev2426L5zFsDfbSX8BYdIy', '백승우', '010-0000-0020', 'NORMAL', 'ACTIVE', '2026-11-20 09:00:00'),
+    (22, 'user21', '$2a$10$S.eqw2.jlqXeT8dlUIxAXeQLGOLIM8eev2426L5zFsDfbSX8BYdIy', '남지호', '010-0000-0021', 'VIP', 'ACTIVE', '2026-11-20 09:00:00'),
+    (23, 'user22', '$2a$10$S.eqw2.jlqXeT8dlUIxAXeQLGOLIM8eev2426L5zFsDfbSX8BYdIy', '심유진', '010-0000-0022', 'VIP', 'ACTIVE', '2026-11-20 09:00:00'),
+    (24, 'user23', '$2a$10$S.eqw2.jlqXeT8dlUIxAXeQLGOLIM8eev2426L5zFsDfbSX8BYdIy', '노건우', '010-0000-0023', 'NORMAL', 'DORMANT', '2026-11-20 09:00:00'),
+    (25, 'user24', '$2a$10$S.eqw2.jlqXeT8dlUIxAXeQLGOLIM8eev2426L5zFsDfbSX8BYdIy', '안소희', '010-0000-0024', 'VIP', 'ACTIVE', '2026-11-20 09:00:00'),
+    (26, 'user25', '$2a$10$S.eqw2.jlqXeT8dlUIxAXeQLGOLIM8eev2426L5zFsDfbSX8BYdIy', '유태민', '010-0000-0025', 'NORMAL', 'ACTIVE', '2026-11-20 09:00:00'),
+    (27, 'user26', '$2a$10$S.eqw2.jlqXeT8dlUIxAXeQLGOLIM8eev2426L5zFsDfbSX8BYdIy', '고은채', '010-0000-0026', 'NORMAL', 'ACTIVE', '2026-11-20 09:00:00'),
+    (28, 'user27', '$2a$10$S.eqw2.jlqXeT8dlUIxAXeQLGOLIM8eev2426L5zFsDfbSX8BYdIy', '홍서윤', '010-0000-0027', 'VIP', 'ACTIVE', '2026-11-20 09:00:00'),
+    (29, 'user28', '$2a$10$S.eqw2.jlqXeT8dlUIxAXeQLGOLIM8eev2426L5zFsDfbSX8BYdIy', '전우진', '010-0000-0028', 'NORMAL', 'ACTIVE', '2026-11-20 09:00:00'),
+    (30, 'user29', '$2a$10$S.eqw2.jlqXeT8dlUIxAXeQLGOLIM8eev2426L5zFsDfbSX8BYdIy', '민지안', '010-0000-0029', 'NORMAL', 'ACTIVE', '2026-11-20 09:00:00');
 
--- Register (24 rows)
+-- Register (29 rows): 회원 한 명당 차량은 하나만 등록
 INSERT INTO register (register_id, vehicle_id, member_id, registered_at) VALUES
     (1, 1, 2, '2026-11-22 15:30:00'),
     (2, 2, 3, '2026-11-22 15:30:00'),
@@ -161,82 +178,21 @@ INSERT INTO register (register_id, vehicle_id, member_id, registered_at) VALUES
     (14, 14, 15, '2026-11-22 15:30:00'),
     (15, 15, 16, '2026-11-22 15:30:00'),
     (16, 16, 17, '2026-11-22 15:30:00'),
-    (17, 17, 2, '2026-11-22 15:30:00'),
-    (18, 18, 3, '2026-11-22 15:30:00'),
-    (19, 19, 4, '2026-11-22 15:30:00'),
-    (20, 20, 5, '2026-11-22 15:30:00'),
-    (21, 21, 6, '2026-11-22 15:30:00'),
-    (22, 22, 7, '2026-11-22 15:30:00'),
-    (23, 23, 8, '2026-11-22 15:30:00'),
-    (24, 2, 2, '2026-11-24 10:00:00'),
-    (25, 31, 3, '2026-11-24 10:00:00'),
-    (26, 32, 4, '2026-11-24 10:00:00');
+    (17, 17, 18, '2026-11-22 15:30:00'),
+    (18, 18, 19, '2026-11-22 15:30:00'),
+    (19, 19, 20, '2026-11-22 15:30:00'),
+    (20, 20, 21, '2026-11-22 15:30:00'),
+    (21, 21, 22, '2026-11-22 15:30:00'),
+    (22, 22, 23, '2026-11-22 15:30:00'),
+    (23, 23, 24, '2026-11-22 15:30:00'),
+    (24, 2, 25, '2026-11-24 10:00:00'),
+    (25, 31, 26, '2026-11-24 10:00:00'),
+    (26, 32, 27, '2026-11-24 10:00:00'),
+    (27, 33, 28, '2026-11-24 10:00:00'),
+    (28, 34, 29, '2026-11-24 10:00:00'),
+    (29, 35, 30, '2026-11-24 10:00:00');
 
--- Parking_record (63 rows)
-INSERT INTO parking_record (record_id, branch_id, seat_id, vehicle_id, entry_time, exit_time, status, updated_at) VALUES
-    (1, 2, 21, 1, '2026-11-23 11:00:00', '2026-11-23 12:00:00', 'EXITED', '2026-11-23 12:00:00'),
-    (2, 1, 10, 2, '2026-11-23 11:20:00', '2026-11-23 12:20:00', 'EXITED', '2026-11-23 12:20:00'),
-    (3, 2, 26, 3, '2026-11-23 11:40:00', '2026-11-23 12:40:00', 'EXITED', '2026-11-23 12:40:00'),
-    (4, 2, 27, 4, '2026-11-23 12:00:00', '2026-11-23 13:00:00', 'EXITED', '2026-11-23 13:00:00'),
-    (5, 1, 16, 5, '2026-11-23 12:20:00', '2026-11-23 13:20:00', 'EXITED', '2026-11-23 13:20:00'),
-    (6, 3, 32, 6, '2026-11-23 12:40:00', '2026-11-23 13:40:00', 'EXITED', '2026-11-23 13:40:00'),
-    (7, 3, 33, 7, '2026-11-23 13:00:00', '2026-11-23 14:00:00', 'EXITED', '2026-11-23 14:00:00'),
-    (8, 1, 7, 8, '2026-11-23 13:20:00', '2026-11-23 14:20:00', 'EXITED', '2026-11-23 14:20:00'),
-    (9, 2, 23, 9, '2026-11-23 13:40:00', '2026-11-23 14:40:00', 'EXITED', '2026-11-23 14:40:00'),
-    (10, 1, 9, 10, '2026-11-23 14:00:00', '2026-11-23 15:00:00', 'EXITED', '2026-11-23 15:00:00'),
-    (11, 1, 13, 11, '2026-11-23 14:20:00', '2026-11-23 15:20:00', 'EXITED', '2026-11-23 15:20:00'),
-    (12, 1, 14, 12, '2026-11-23 14:40:00', '2026-11-23 15:40:00', 'EXITED', '2026-11-23 15:40:00'),
-    (13, 3, 36, 13, '2026-11-23 15:00:00', '2026-11-23 16:00:00', 'EXITED', '2026-11-23 16:00:00'),
-    (14, 2, 19, 14, '2026-11-23 15:20:00', '2026-11-23 16:20:00', 'EXITED', '2026-11-23 16:20:00'),
-    (15, 2, 20, 15, '2026-11-23 15:40:00', '2026-11-23 16:40:00', 'EXITED', '2026-11-23 16:40:00'),
-    (16, 2, 21, 16, '2026-11-23 16:00:00', '2026-11-23 17:00:00', 'EXITED', '2026-11-23 17:00:00'),
-    (17, 1, 16, 17, '2026-11-23 16:20:00', '2026-11-23 17:20:00', 'EXITED', '2026-11-23 17:20:00'),
-    (18, 2, 26, 18, '2026-11-23 16:40:00', '2026-11-23 17:40:00', 'EXITED', '2026-11-23 17:40:00'),
-    (19, 2, 25, 7, '2026-11-24 11:00:00', '2026-11-24 12:00:00', 'EXITED', '2026-11-24 12:00:00'),
-    (20, 2, 26, 8, '2026-11-24 11:20:00', '2026-11-24 12:20:00', 'EXITED', '2026-11-24 12:20:00'),
-    (21, 1, 12, 9, '2026-11-24 11:40:00', '2026-11-24 12:40:00', 'EXITED', '2026-11-24 12:40:00'),
-    (22, 3, 31, 10, '2026-11-24 12:00:00', '2026-11-24 13:00:00', 'EXITED', '2026-11-24 13:00:00'),
-    (23, 3, 32, 11, '2026-11-24 12:20:00', '2026-11-24 13:20:00', 'EXITED', '2026-11-24 13:20:00'),
-    (24, 3, 33, 12, '2026-11-24 12:40:00', '2026-11-24 13:40:00', 'EXITED', '2026-11-24 13:40:00'),
-    (25, 2, 22, 13, '2026-11-24 13:00:00', '2026-11-24 14:00:00', 'EXITED', '2026-11-24 14:00:00'),
-    (26, 1, 8, 14, '2026-11-24 13:20:00', '2026-11-24 14:20:00', 'EXITED', '2026-11-24 14:20:00'),
-    (27, 1, 9, 15, '2026-11-24 13:40:00', '2026-11-24 14:40:00', 'EXITED', '2026-11-24 14:40:00'),
-    (28, 1, 13, 16, '2026-11-24 14:00:00', '2026-11-24 15:00:00', 'EXITED', '2026-11-24 15:00:00'),
-    (29, 3, 35, 17, '2026-11-24 14:20:00', '2026-11-24 15:20:00', 'EXITED', '2026-11-24 15:20:00'),
-    (30, 1, 15, 18, '2026-11-24 14:40:00', '2026-11-24 15:40:00', 'EXITED', '2026-11-24 15:40:00'),
-    (31, 2, 19, 19, '2026-11-24 15:00:00', '2026-11-24 16:00:00', 'EXITED', '2026-11-24 16:00:00'),
-    (32, 2, 20, 20, '2026-11-24 15:20:00', '2026-11-24 16:20:00', 'EXITED', '2026-11-24 16:20:00'),
-    (33, 1, 12, 21, '2026-11-24 15:40:00', '2026-11-24 16:40:00', 'EXITED', '2026-11-24 16:40:00'),
-    (34, 2, 25, 22, '2026-11-24 16:00:00', '2026-11-24 17:00:00', 'EXITED', '2026-11-24 17:00:00'),
-    (35, 2, 26, 23, '2026-11-24 16:20:00', '2026-11-24 17:20:00', 'EXITED', '2026-11-24 17:20:00'),
-    (36, 2, 27, 24, '2026-11-24 16:40:00', '2026-11-24 17:40:00', 'EXITED', '2026-11-24 17:40:00'),
-    (37, 1, 11, 13, '2026-11-25 11:00:00', '2026-11-25 12:00:00', 'EXITED', '2026-11-25 12:00:00'),
-    (38, 2, 27, 14, '2026-11-25 11:20:00', '2026-11-25 12:20:00', 'EXITED', '2026-11-25 12:20:00'),
-    (39, 3, 31, 15, '2026-11-25 11:40:00', '2026-11-25 12:40:00', 'EXITED', '2026-11-25 12:40:00'),
-    (40, 3, 32, 16, '2026-11-25 12:00:00', '2026-11-25 13:00:00', 'EXITED', '2026-11-25 13:00:00'),
-    (41, 1, 18, 17, '2026-11-25 12:20:00', '2026-11-25 13:20:00', 'EXITED', '2026-11-25 13:20:00'),
-    (42, 1, 7, 18, '2026-11-25 12:40:00', '2026-11-25 13:40:00', 'EXITED', '2026-11-25 13:40:00'),
-    (43, 1, 8, 19, '2026-11-25 13:00:00', '2026-11-25 14:00:00', 'EXITED', '2026-11-25 14:00:00'),
-    (44, 1, 9, 20, '2026-11-25 13:20:00', '2026-11-25 14:20:00', 'EXITED', '2026-11-25 14:20:00'),
-    (45, 3, 34, 21, '2026-11-25 13:40:00', '2026-11-25 14:40:00', 'EXITED', '2026-11-25 14:40:00'),
-    (46, 1, 14, 22, '2026-11-25 14:00:00', '2026-11-25 15:00:00', 'EXITED', '2026-11-25 15:00:00'),
-    (47, 1, 15, 23, '2026-11-25 14:20:00', '2026-11-25 15:20:00', 'EXITED', '2026-11-25 15:20:00'),
-    (48, 2, 19, 24, '2026-11-25 14:40:00', '2026-11-25 15:40:00', 'EXITED', '2026-11-25 15:40:00'),
-    (49, 1, 11, 25, '2026-11-25 15:00:00', '2026-11-25 16:00:00', 'EXITED', '2026-11-25 16:00:00'),
-    (50, 2, 21, 26, '2026-11-25 15:20:00', '2026-11-25 16:20:00', 'EXITED', '2026-11-25 16:20:00'),
-    (51, 2, 25, 27, '2026-11-25 15:40:00', '2026-11-25 16:40:00', 'EXITED', '2026-11-25 16:40:00'),
-    (52, 2, 26, 28, '2026-11-25 16:00:00', '2026-11-25 17:00:00', 'EXITED', '2026-11-25 17:00:00'),
-    (53, 1, 18, 29, '2026-11-25 16:20:00', '2026-11-25 17:20:00', 'EXITED', '2026-11-25 17:20:00'),
-    (54, 3, 31, 30, '2026-11-25 16:40:00', '2026-11-25 17:40:00', 'EXITED', '2026-11-25 17:40:00'),
-    (55, 1, 1, 1, '2026-11-26 13:00:00', '2026-11-26 14:10:00', 'EXITED', '2026-11-26 14:10:00'),
-    (56, 1, 10, 2, '2026-11-26 13:05:00', NULL, 'PARKED', '2026-11-26 14:10:00'),
-    (57, 1, 14, 3, '2026-11-26 13:10:00', NULL, 'PARKED', '2026-11-26 14:10:00'),
-    (58, 2, 19, 4, '2026-11-26 13:15:00', NULL, 'PARKED', '2026-11-26 14:10:00'),
-    (59, 2, 23, 5, '2026-11-26 13:20:00', NULL, 'ENTERED', '2026-11-26 14:10:00'),
-    (60, 2, 25, 6, '2026-11-26 13:25:00', NULL, 'ENTERED', '2026-11-26 14:10:00'),
-    (61, 1, NULL, 24, '2026-11-26 14:25:40', NULL, 'NEEDS_CHECK', '2026-11-26 14:25:40'),
-    (62, 2, NULL, 25, '2026-11-26 14:35:00', NULL, 'NEEDS_CHECK', '2026-11-26 14:35:00'),
-    (63, 1, NULL, 26, '2026-11-26 14:20:05', NULL, 'NEEDS_CHECK', '2026-11-26 14:21:00');
+-- Parking_record, Payment: 파일 맨 아래에서 2026-12-01 ~ 2027-01-31 기록을 만든다
 
 -- Admin (4 rows)
 INSERT INTO admin (admin_id, branch_id, name, login_id, password, updated_at) VALUES
@@ -262,5 +218,151 @@ SELECT setval(pg_get_serial_sequence('register', 'register_id'), COALESCE(MAX(re
 SELECT setval(pg_get_serial_sequence('parking_record', 'record_id'), COALESCE(MAX(record_id), 0) + 1, false) FROM parking_record;
 SELECT setval(pg_get_serial_sequence('admin', 'admin_id'), COALESCE(MAX(admin_id), 0) + 1, false) FROM admin;
 SELECT setval(pg_get_serial_sequence('fee_policy', 'policy_id'), COALESCE(MAX(policy_id), 0) + 1, false) FROM fee_policy;
+
+-- 입출차 기록과 결제 내역: 2026-12-01 ~ 2027-01-31, 세 지점 모두
+-- 날짜와 대수는 고정이라 언제 실행해도 같다. 아래 두 가지만 실행한 시각에 맞춰 달라진다.
+--   지금 주차장에 있는 차 (맨 아래 INSERT, 그 시각에 아직 안 나간 차)
+--   번호판 확인이 필요한 기록 (강남점은 이번 주 월~수 하루 1건 + 밀린 기록 2건, 판교점 1건)
+-- 아직 오지 않은 날짜의 기록은 모두 출차까지 끝난 것으로 넣는다.
+-- 앱의 '내 결제 내역'은 날짜를 거르지 않아서 미래 날짜의 결제도 보인다.
+-- 요금: 30분 이내 무료, 일반 회원 60분·VIP 120분 무료, 10분당 1,000원, 하루 최대 30,000원 (위 Fee_policy와 같게)
+-- 결제 내역의 payment_key는 가짜 값이라 관리자 화면에서 환불하면 토스가 거절한다.
+SET LOCAL TIME ZONE 'Asia/Seoul';
+with v as (
+  -- 차량마다 처음 등록한 회원의 등급 (회원이 아니면 null)
+  -- 시연 영상에 나오는 1·7·8번(12가 3456, 18서 3894, 19아 3967)은 빼고, 그 순서에 33·34·35번을 넣는다
+  select vehicle_id, plate_number, vehicle_type, member_id, grade,
+    row_number() over (order by case vehicle_id when 33 then 1 when 34 then 7 when 35 then 8 else vehicle_id end)-1 rn, count(*) over () n
+  from (select distinct on (vh.vehicle_id) vh.vehicle_id, vh.plate_number, vh.vehicle_type, m.member_id, m.grade
+        from vehicle vh
+        -- 31, 32번은 번호판 인식 시연용 차량이라 결제 기록 없이 짧게 머문 것으로 만든다
+        left join register g on g.vehicle_id = vh.vehicle_id and vh.vehicle_id not in (31, 32)
+        left join member m on m.member_id = g.member_id
+        where vh.vehicle_id not in (1, 7, 8)
+        order by vh.vehicle_id, g.registered_at) owner),
+-- 강남점 미정산 예시(i=3)에 쓸 비회원 차량: 회원 차량은 60분까지 무료라 40분 주차로는 미정산이 되지 않는다
+guest as (select vehicle_id, plate_number, vehicle_type, row_number() over (order by vehicle_id)-1 rn, count(*) over () n from v where grade is null),
+-- 주(월요일)마다 강남점에 하루 몇 대 들어오는지(월~일), 어느 요일에 비회원 미정산이 1건 있는지 (0 = 월요일)
+weeks(monday, counts, unpaid_days) as (values
+  (date '2026-11-30', array[ 7, 8, 8, 9,11,16,14], array[2,5]),
+  (date '2026-12-07', array[ 8, 8, 9, 9,12,17,15], array[0,3,5]),
+  (date '2026-12-14', array[ 8, 9,10, 9,13,19,17], array[1,3,4,6]),
+  (date '2026-12-21', array[10,10,11,11,14,21,19], array[0,1,2,3,4,5,6]),
+  (date '2026-12-28', array[11,12,12,10,14,20,18], array[2,5]),
+  (date '2027-01-04', array[ 9, 9,10,10,13,18,16], array[0,4]),
+  (date '2027-01-11', array[ 9,10,10,11,14,19,17], array[1,3,6]),
+  (date '2027-01-18', array[ 8, 9, 9,10,12,18,15], array[2,4]),
+  (date '2027-01-25', array[ 9, 9,10,11,13,19,16], array[0,3,5])),
+-- 지점별 대수: 판교점은 강남점의 40%, 부산점은 30% 정도
+-- i는 하루 안에서 지점끼리 겹치지 않는 번호(1~32)라, 같은 차가 하루에 두 지점에 들어가지 않는다. j는 지점 안에서의 순서
+slot as (
+  select 1 as branch_id, monday, d, i, i as j, 0 as shift, d = any(unpaid_days) and i = 3 as unpaid
+  from weeks cross join generate_series(0,6) d cross join lateral generate_series(1, counts[d+1]) i
+  union all
+  select 2, monday, d, 21+j, j, 11, d in (2,5)
+  from weeks cross join generate_series(0,6) d cross join lateral generate_series(1, least(6, greatest(3, round(counts[d+1]*0.4)::int))) j
+  union all
+  select 3, monday, d, 27+j, j, 23, d = 4
+  from weeks cross join generate_series(0,6) d cross join lateral generate_series(1, least(5, greatest(2, round(counts[d+1]*0.3)::int))) j),
+plan as (
+  select branch_id, monday, d, i, unpaid,
+    monday::timestamp + d*interval '1 day' + (d*3 + shift)*interval '1 minute'
+    -- 들어오는 시각(0시부터 몇 분). 번호가 작은 것부터 쓰므로 대수가 적은 날에도 붐비는 시간은 비슷하다
+    + case
+        when d < 5 then (array[845,690,730,1085,920,1045,640,860,970,1100,665,795,755,1065])[j]
+        else greatest(605, (array[905,850,740,965,795,920,670,865,1025,930,815,980,875,760,1085,635,940,785,695,842,995])[j]
+          - case when d = 6 then 60 else 0 end)  -- 일요일은 토요일보다 1시간 일찍 붐빈다
+      end * interval '1 minute' as entry_t,
+    -- 머문 시간(분): 주말로 갈수록 길고, 12월 초는 조금 짧다
+    (array[60,95,40,130,75,110,55,150,85,120,45,70,100,65])[(j-1) % 14 + 1] + d*7 - case when monday < date '2026-12-14' then 6 else 0 end as mins,
+    -- 차량 고르기: 매주 같은 차량을 써야 회원 비율이 같아져 요금 비교가 자연스럽다 (5칸씩 건너뛰어 회원·비회원을 섞음)
+    (d*12 + i) * 5 as k
+  from slot),
+car as (
+  select p.branch_id, p.monday, p.d, p.i, p.entry_t,
+    coalesce(guest.vehicle_id, v.vehicle_id) as vehicle_id,
+    coalesce(guest.plate_number, v.plate_number) as plate_number,
+    coalesce(guest.vehicle_type, v.vehicle_type) as vehicle_type,
+    case when guest.vehicle_id is null then v.member_id end as member_id,
+    case when guest.vehicle_id is null then v.grade end as grade,
+    case
+      when guest.vehicle_id is not null or v.grade is not null then p.mins
+      when p.branch_id <> 1 and p.unpaid and v.vehicle_id <= 30 then 40 + p.d*3  -- 판교점·부산점의 미정산 예시
+      else 12 + (p.i*7 + p.d*3) % 17  -- 나머지 비회원은 12~28분만 머물다 나간다 (30분 이내 무료)
+    end as mins
+  from plan p
+  join v on v.rn = p.k % v.n
+  left join guest on p.branch_id = 1 and p.unpaid and guest.rn = p.d % guest.n
+  where p.entry_t >= timestamp '2026-12-01' and p.entry_t < timestamp '2027-02-01'),
+r as (
+  select car.*,
+    entry_t + mins*interval '1 minute' as exit_t,
+    (entry_t < now()::timestamp and entry_t + mins*interval '1 minute' >= now()::timestamp) as inside,
+    (branch_id = 1 and monday = date_trunc('week', now()::timestamp)::date and i = 8 and d < 3 and entry_t < now()::timestamp) as chk,
+    -- 일부만 결제한 차량: 12월 19일(토) 강남점에 가장 오래 머문 회원 1대
+    (branch_id = 1 and monday = date '2026-12-14' and d = 5 and grade is not null
+      and row_number() over (partition by branch_id, monday, d order by (grade is not null) desc, mins desc, i) = 1) as part,
+    case when mins <= 30 then mins when grade = 'VIP' then 120 when grade is not null then 60 else 0 end as free_mins
+  from car),
+bill as (
+  -- 결제한 시점(입차 후 몇 분): 회원은 출차 3분 전, 일부만 결제한 차량은 40분 전, 비회원은 출차한 때
+  select r.*, case when part then mins - 40 when grade is null then mins else least(mins, greatest(free_mins + 1, mins - 3)) end as pay_mins
+  from r
+  -- 2~6번 차량은 지금 주차 중(맨 아래 INSERT)이라 오늘 그 시간과 겹치는 기록은 뺀다
+  where not (vehicle_id between 2 and 6 and entry_t::date = now()::date and exit_t > now()::timestamp - interval '2 hours')
+  -- 다른 시연용 차량은 언제든 입차를 시험할 수 있게 주차장 안에 두지 않는다
+    and not (vehicle_id in (31, 32) and inside)),
+fee as (
+  -- pay_fee: 결제한 때의 요금, fee: 기록에 남는 요금 (일부만 결제한 차량은 나갈 때까지의 요금)
+  select bill.*,
+    least(ceil(greatest(0, pay_mins - free_mins) / 10.0) * 1000, ceil(pay_mins / 1440.0) * 30000)::int as pay_fee,
+    least(ceil(greatest(0, fee_mins - free_mins) / 10.0) * 1000, ceil(fee_mins / 1440.0) * 30000)::int as fee,
+    -- 그날 그 지점에 들어온 순서대로 주차면을 돌려 쓴다 (전기차는 전기차 자리)
+    row_number() over (partition by branch_id, entry_t::date, vehicle_type order by entry_t, vehicle_id)-1 as seat_order
+  from bill
+  cross join lateral (select case when part then mins else pay_mins end as fee_mins) f),
+seat as (
+  select f.branch_id, s.seat_id, s.seat_type, row_number() over (partition by f.branch_id, s.seat_type order by s.seat_id)-1 rn, count(*) over (partition by f.branch_id, s.seat_type) n
+  from parking_seat s join parking_zone z on z.zone_id = s.zone_id join parking_floor f on f.floor_id = z.floor_id
+  where s.is_active),
+rec as (
+  insert into parking_record(branch_id, seat_id, vehicle_id, entry_time, exit_time, status, fee_amount, payment_state, status_changed_at, updated_at)
+  select fee.branch_id,
+    case when chk or inside then null
+      when seat.seat_id in (10, 14, 19, 23, 25) and entry_t::date = now()::date and exit_t > now()::timestamp - interval '2 hours' then null  -- 지금 차 있는 자리
+      else seat.seat_id end,
+    vehicle_id, entry_t,
+    case when chk or inside then null else exit_t end,
+    case when chk then 'NEEDS_CHECK' when inside then 'ENTERED' else 'EXITED' end,
+    case when chk or inside then null else fee end,
+    case when chk or inside then null when fee = 0 then 'FREE' when grade is null or part then 'UNPAID' else 'PAID' end,
+    case when chk or inside then entry_t else exit_t end, case when chk or inside then entry_t else exit_t end
+  from fee
+  left join seat on seat.branch_id = fee.branch_id and seat.seat_type = fee.vehicle_type and seat.rn = fee.seat_order % seat.n
+  order by entry_t, fee.branch_id
+  returning record_id, vehicle_id, entry_time, payment_state)
+insert into payment(order_id, order_name, record_id, member_id, amount, paid_until, status, payment_key, approved_at, created_at, updated_at)
+select 'CHAGOK-demo-' || rec.record_id, '차곡 주차요금 ' || fee.plate_number, rec.record_id, fee.member_id, fee.pay_fee,
+  pay_t, 'DONE', 'demo-' || rec.record_id, pay_t, pay_t, pay_t
+from rec
+join fee on fee.vehicle_id = rec.vehicle_id and fee.entry_t = rec.entry_time
+cross join lateral (select fee.entry_t + fee.pay_mins*interval '1 minute' as pay_t) p
+where rec.payment_state = 'PAID' or (fee.part and fee.pay_fee > 0)
+order by rec.record_id;
+
+-- 지금 주차장에 있는 차 5대 (위 Vehicle, Parking_seat의 현재 주차면과 같게)와 번호판 확인이 필요한 기록 3건
+INSERT INTO parking_record (branch_id, seat_id, vehicle_id, entry_time, exit_time, status, status_changed_at, updated_at)
+select branch_id, seat_id, vehicle_id, entry_t, null, status, entry_t, entry_t
+from (select date_trunc('minute', now()::timestamp) as t, date_trunc('week', now()::timestamp) as monday) base
+cross join lateral (values
+  (1, 10, 2, t - interval '95 minutes', 'PARKED'),
+  (1, 14, 3, t - interval '80 minutes', 'PARKED'),
+  (2, 19, 4, t - interval '65 minutes', 'PARKED'),
+  (2, 23, 5, t - interval '50 minutes', 'ENTERED'),
+  (2, 25, 6, t - interval '35 minutes', 'ENTERED'),
+  (1, null, 24, monday - interval '16 days' + interval '14 hours 25 minutes', 'NEEDS_CHECK'),
+  (1, null, 26, monday - interval '16 days' + interval '14 hours 20 minutes', 'NEEDS_CHECK'),
+  (2, null, 25, t - interval '1 day', 'NEEDS_CHECK')
+) x(branch_id, seat_id, vehicle_id, entry_t, status);
 
 COMMIT;
