@@ -38,15 +38,15 @@ public class ReportController {
     // 숫자 + AI 요약(관리자의 담당 지점만). week를 안 보내면 이번 주
     @GetMapping("/get_weeklyReport")
     public WeeklyReportDto getWeeklyReport(@AuthenticationPrincipal LoginUser loginUser,
-            @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate week,
-            @RequestParam(defaultValue = "false") boolean refresh) {
+            @RequestParam(value = "week", required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate week,
+            @RequestParam(value = "refresh", defaultValue = "false") boolean refresh) {
         return weeklyReportService.getWeeklyReport(loginUser, week, refresh);
     }
 
     // PDF 보고서의 그래프용 집계 (끝난 주만). 예: /get_weeklyCharts?week=2026-12-14
     @GetMapping("/get_weeklyCharts")
     public WeeklyChartDto getWeeklyCharts(@AuthenticationPrincipal LoginUser loginUser,
-            @RequestParam @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate week) {
+            @RequestParam("week") @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate week) {
         return weeklyChartService.getWeeklyCharts(loginUser, week);
     }
 }
