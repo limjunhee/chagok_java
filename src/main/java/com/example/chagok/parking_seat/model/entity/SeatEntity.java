@@ -57,4 +57,9 @@ public class SeatEntity extends BaseTime {
     public void changeActive(boolean active) {
         this.active = active;
     }
+
+    public void updateOccupancy(OccupancyStatus occupancyStatus, LocalDateTime detectedAt) {
+        this.occupancyStatus = occupancyStatus;
+        this.lastDetectedAt = detectedAt;
+    }
 }
