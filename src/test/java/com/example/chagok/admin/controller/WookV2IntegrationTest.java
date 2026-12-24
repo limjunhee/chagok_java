@@ -337,15 +337,16 @@ class WookV2IntegrationTest {
         List<JsonNode> events = readAllEvents(sessionId, 0, admin1AToken, true);
         assertThat(events.get(events.size() - 1).path("data").path("status").asString()).isEqualTo("COMPLETED");
 
-        // Verify match_result events fired BEFORE source_complete (immediate FIFO matching!)
+        // Verify match_result events fired BEFORE the last source_complete (immediate FIFO matching!)
+        // 번호판·주차 스트림은 따로 도착하므로, 먼저 온 source_complete와는 순서를 비교할 수 없음
         long firstMatchSeq = events.stream()
                 .filter(e -> "match_result".equals(e.path("type").asString())
                         && "OCR_ERROR".equals(e.path("data").path("match_status").asString()))
                 .findFirst().orElseThrow().path("event_seq").asLong();
-        long firstSourceCompleteSeq = events.stream()
+        long lastSourceCompleteSeq = events.stream()
                 .filter(e -> "source_complete".equals(e.path("type").asString()))
-                .findFirst().orElseThrow().path("event_seq").asLong();
-        assertThat(firstMatchSeq).isLessThan(firstSourceCompleteSeq);
+                .reduce((first, second) -> second).orElseThrow().path("event_seq").asLong();
+        assertThat(firstMatchSeq).isLessThan(lastSourceCompleteSeq);
 
         // Exactly 3 confirmed match_results (no double matching!)
         long confirmedMatches = events.stream()
