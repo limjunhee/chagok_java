@@ -138,6 +138,8 @@ public class SecurityConfig {
                         // 테스트 쿠폰 이벤트: 관리자는 운영, 회원은 참여
                         .requestMatchers("/api/admin/event", "/api/admin/event/**")
                         .hasRole("ADMIN")
+                        .requestMatchers("/api/admin/wook-analysis/v2", "/api/admin/wook-analysis/v2/**")
+                        .hasRole("ADMIN")
                         .requestMatchers("/api/event", "/api/event/**")
                         .hasRole("MEMBER")
                         // 지점 생성·삭제는 샘플 SQL로 관리합니다.

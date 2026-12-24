@@ -76,7 +76,9 @@ public class SeatService {
      */
     @Transactional
     public RecognizedSeatSaveResult saveRecognizedSeats(
-            Long branchId, String floorName, Integer floorOrder, String zoneName, List<String> seatNos) {
+            LoginUser loginUser, Long branchId, String floorName, Integer floorOrder, String zoneName,
+            List<String> seatNos) {
+        accessChecker.checkAdminBranch(loginUser, branchId);
         // 잘못된 입력은 지점에 잠금을 걸기 전에 검사합니다.
         String floorLabel = validateLocationName(floorName, "층 이름");
         String zoneLabel = validateLocationName(zoneName, "구역명");
@@ -120,7 +122,8 @@ public class SeatService {
             List<SeatDto> seats = new ArrayList<>(storedSeats.size() + newSeats.size());
             storedSeats.stream().map(SeatDto::from).forEach(seats::add);
             seatRepository.saveAllAndFlush(newSeats).stream().map(SeatDto::from).forEach(seats::add);
-            return new RecognizedSeatSaveResult(FloorDto.entityToDto(floor), ZoneDto.from(zone), seats, newSeats.size());
+            return new RecognizedSeatSaveResult(FloorDto.entityToDto(floor), ZoneDto.from(zone), seats,
+                    newSeats.size());
         } catch (DataIntegrityViolationException exception) {
             // DB 제약 조건이 충돌하면 409를 반환해 화면에서 다시 조회하거나 저장할 수 있게 합니다.
             throw new ResponseStatusException(
