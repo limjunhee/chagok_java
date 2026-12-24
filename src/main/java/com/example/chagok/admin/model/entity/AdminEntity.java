@@ -1,5 +1,7 @@
 package com.example.chagok.admin.model.entity;
 
+import org.hibernate.annotations.ColumnDefault;
+
 import com.example.chagok.BaseTime;
 import com.example.chagok.branch.model.entity.BranchEntity;
 
@@ -38,4 +40,11 @@ public class AdminEntity extends BaseTime {
 
     @Column(name = "password", nullable = false, length = 255)
     private String password; // BCrypt로 암호화된 값
+
+    @Column(name = "report_email", length = 100)
+    private String reportEmail; // 주간 보고서를 받을 이메일 (아직 안 정했으면 null)
+
+    @ColumnDefault("false") // 이미 있는 관리자 행에도 false 채워짐
+    @Column(name = "report_mail_enabled", nullable = false)
+    private boolean reportMailEnabled; // 매주 월요일 주간 보고서 자동 전송 여부
 }
