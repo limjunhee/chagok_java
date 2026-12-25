@@ -16,10 +16,18 @@ public final class WookV2Dtos {
     private WookV2Dtos() {
     }
 
+    public record SessionAnalysisOptions(
+            @JsonProperty("vehicleRetentionSec") double vehicleRetentionSec,
+            @JsonProperty("plateFrameStep") int plateFrameStep,
+            @JsonProperty("plateLostFrames") int plateLostFrames,
+            @JsonProperty("plateMaxOcrRuns") int plateMaxOcrRuns) {
+    }
+
     public record SessionAcceptedResponse(
             @JsonProperty("session_id") String sessionId,
             @JsonProperty("status") String status,
-            @JsonProperty("server_instance_id") String serverInstanceId) {
+            @JsonProperty("server_instance_id") String serverInstanceId,
+            @JsonProperty("analysisOptions") SessionAnalysisOptions analysisOptions) {
     }
 
     public record SessionCancelResponse(
@@ -73,6 +81,33 @@ public final class WookV2Dtos {
             @JsonProperty("parking_confirm_sec") double parkingConfirmSec) {
     }
 
+    public record PlatePythonAnalysisOptions(
+            @JsonProperty("track_interval_sec") double trackIntervalSec,
+            @JsonProperty("ocr_interval_sec") double ocrIntervalSec,
+            @JsonProperty("parking_check_interval_sec") double parkingCheckIntervalSec,
+            @JsonProperty("stop_confirm_sec") double stopConfirmSec,
+            @JsonProperty("parking_confirm_sec") double parkingConfirmSec,
+            @JsonProperty("plate_frame_step") int plateFrameStep,
+            @JsonProperty("plate_lost_frames") int plateLostFrames,
+            @JsonProperty("max_ocr_runs") int maxOcrRuns) {
+    }
+
+    public record ParkingPythonAnalysisOptions(
+            @JsonProperty("track_interval_sec") double trackIntervalSec,
+            @JsonProperty("ocr_interval_sec") double ocrIntervalSec,
+            @JsonProperty("parking_check_interval_sec") double parkingCheckIntervalSec,
+            @JsonProperty("stop_confirm_sec") double stopConfirmSec,
+            @JsonProperty("parking_confirm_sec") double parkingConfirmSec,
+            @JsonProperty("relink_limit_sec") double relinkLimitSec,
+            @JsonProperty("track_buffer_sec") double trackBufferSec) {
+    }
+
+    public record ConfidenceSnapshot(
+            @JsonProperty("vehicle_detection") Double vehicleDetection,
+            @JsonProperty("plate_detection") Double plateDetection,
+            @JsonProperty("ocr_vote_agreement") Double ocrVoteAgreement) {
+    }
+
     public record PlateSlotSnapshot(
             @JsonProperty("detection_id") String detectionId,
             @JsonProperty("entry_order") int entryOrder,
@@ -80,7 +115,8 @@ public final class WookV2Dtos {
             @JsonProperty("ocr_status") String ocrStatus,
             @JsonProperty("matched") boolean matched,
             @JsonProperty("matched_analysis_vehicle_id") String matchedAnalysisVehicleId,
-            @JsonProperty("video_time_sec") Double videoTimeSec) {
+            @JsonProperty("video_time_sec") Double videoTimeSec,
+            @JsonProperty("confidence") ConfidenceSnapshot confidence) {
     }
 
     public record VehicleSlotSnapshot(
@@ -103,7 +139,8 @@ public final class WookV2Dtos {
             @JsonProperty("vehicle_id") Long vehicleId,
             @JsonProperty("save_status") String saveStatus,
             @JsonProperty("save_reason") String saveReason,
-            @JsonProperty("video_time_sec") Double videoTimeSec) {
+            @JsonProperty("video_time_sec") Double videoTimeSec,
+            @JsonProperty("confidence") ConfidenceSnapshot confidence) {
     }
 
     public record ErrorSnapshot(
@@ -153,7 +190,8 @@ public final class WookV2Dtos {
             @JsonProperty("plates") List<PlateSlotSnapshot> plates,
             @JsonProperty("vehicles") List<VehicleSlotSnapshot> vehicles,
             @JsonProperty("errors") List<ErrorSnapshot> errors,
-            @JsonProperty("metrics") MetricsSnapshot metrics) {
+            @JsonProperty("metrics") MetricsSnapshot metrics,
+            @JsonProperty("analysisOptions") SessionAnalysisOptions analysisOptions) {
     }
 
     public record VehicleSaveRequest(
@@ -217,7 +255,8 @@ public final class WookV2Dtos {
             @JsonProperty("vehicle_id") Long vehicleId,
             @JsonProperty("created_at") LocalDateTime createdAt,
             @JsonProperty("updated_at") LocalDateTime updatedAt,
-            @JsonProperty("parking_record") LinkedParkingRecord parkingRecord) {
+            @JsonProperty("parking_record") LinkedParkingRecord parkingRecord,
+            @JsonProperty("confidence") ConfidenceSnapshot confidence) {
     }
 
     public record SessionRecordsResponse(

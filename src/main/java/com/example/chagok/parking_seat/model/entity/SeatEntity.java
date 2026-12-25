@@ -13,8 +13,7 @@ import java.time.LocalDateTime;
 @Entity
 @Getter
 @NoArgsConstructor(access = AccessLevel.PROTECTED)
-@Table(name = "parking_seat", uniqueConstraints = @UniqueConstraint(
-       name = "uk_parking_seat_zone_no", columnNames = {"zone_id", "seat_no" }))
+@Table(name = "parking_seat")
 public class SeatEntity extends BaseTime {
 
     @Id
@@ -38,10 +37,13 @@ public class SeatEntity extends BaseTime {
 
     @Enumerated(EnumType.STRING)
     @Column(name = "occupancy_status", nullable = false, length = 20)
-    private OccupancyStatus occupancyStatus = OccupancyStatus.UNKNOWN;
+    private OccupancyStatus occupancyStatus = OccupancyStatus.EMPTY;
 
     @Column(name = "last_detected_at")
     private LocalDateTime lastDetectedAt;
+
+    @Column(name = "retired_at")
+    private LocalDateTime retiredAt;
 
     public SeatEntity(ZoneEntity zone, String seatNo, SeatType seatType) {
         this.zone = zone;
@@ -61,5 +63,13 @@ public class SeatEntity extends BaseTime {
     public void updateOccupancy(OccupancyStatus occupancyStatus, LocalDateTime detectedAt) {
         this.occupancyStatus = occupancyStatus;
         this.lastDetectedAt = detectedAt;
+    }
+
+    public boolean isRetired() {
+        return retiredAt != null;
+    }
+
+    public void retire(LocalDateTime retiredAt) {
+        this.retiredAt = retiredAt;
     }
 }

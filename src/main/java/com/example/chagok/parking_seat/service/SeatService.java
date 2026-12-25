@@ -181,6 +181,7 @@ public class SeatService {
                   and s.zone.floor.active = true
                   and s.zone.active = true
                   and s.active = true
+                  and s.retiredAt is null
                   and s.occupancyStatus = :occupancyStatus
                 """, Long.class)
                 .setParameter("branchId", branchId)

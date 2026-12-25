@@ -39,6 +39,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
+import java.util.regex.Pattern;
 
 import jakarta.annotation.PreDestroy;
 import jakarta.servlet.http.HttpServletResponse;
@@ -68,17 +69,20 @@ import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.util.DefaultUriBuilderFactory;
 import org.springframework.web.util.UriBuilder;
 
-import com.example.chagok.admin.model.dto.WookV2Dtos.AnalysisOptions;
+import com.example.chagok.admin.model.dto.WookV2Dtos.ConfidenceSnapshot;
 import com.example.chagok.admin.model.dto.WookV2Dtos.ContextSeat;
 import com.example.chagok.admin.model.dto.WookV2Dtos.ErrorSnapshot;
 import com.example.chagok.admin.model.dto.WookV2Dtos.EventEnvelope;
 import com.example.chagok.admin.model.dto.WookV2Dtos.MetricsSnapshot;
 import com.example.chagok.admin.model.dto.WookV2Dtos.OperationalSaveOutcome;
 import com.example.chagok.admin.model.dto.WookV2Dtos.ParkingContext;
+import com.example.chagok.admin.model.dto.WookV2Dtos.ParkingPythonAnalysisOptions;
 import com.example.chagok.admin.model.dto.WookV2Dtos.PersistOutcome;
+import com.example.chagok.admin.model.dto.WookV2Dtos.PlatePythonAnalysisOptions;
 import com.example.chagok.admin.model.dto.WookV2Dtos.PlateSlotSnapshot;
 import com.example.chagok.admin.model.dto.WookV2Dtos.SavedSeatInfo;
 import com.example.chagok.admin.model.dto.WookV2Dtos.SessionAcceptedResponse;
+import com.example.chagok.admin.model.dto.WookV2Dtos.SessionAnalysisOptions;
 import com.example.chagok.admin.model.dto.WookV2Dtos.SessionCancelResponse;
 import com.example.chagok.admin.model.dto.WookV2Dtos.SessionRecordsResponse;
 import com.example.chagok.admin.model.dto.WookV2Dtos.SessionStatusResponse;
@@ -110,6 +114,20 @@ public class WookServiceV2 {
     private static final ZoneId SEOUL = ZoneId.of("Asia/Seoul");
     private static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(3);
     private static final long SUBSCRIBER_WAIT_MS = 5_000L;
+    private static final double DEFAULT_VEHICLE_RETENTION_SEC = 1.2;
+    private static final double MIN_VEHICLE_RETENTION_SEC = 1.2;
+    private static final double MAX_VEHICLE_RETENTION_SEC = 3.0;
+    private static final int DEFAULT_PLATE_FRAME_STEP = 2;
+    private static final int MIN_PLATE_FRAME_STEP = 1;
+    private static final int MAX_PLATE_FRAME_STEP = 30;
+    private static final int DEFAULT_PLATE_LOST_FRAMES = 15;
+    private static final int MIN_PLATE_LOST_FRAMES = 1;
+    private static final int MAX_PLATE_LOST_FRAMES = 120;
+    private static final int DEFAULT_PLATE_MAX_OCR_RUNS = 12;
+    private static final int MIN_PLATE_MAX_OCR_RUNS = 1;
+    private static final int MAX_PLATE_MAX_OCR_RUNS = 60;
+    private static final Pattern DECIMAL_PATTERN = Pattern.compile("^[+-]?(\\d+(\\.\\d+)?|\\.\\d+)$");
+    private static final Pattern INTEGER_PATTERN = Pattern.compile("^[+-]?\\d+$");
     private static final Set<String> VALID_ENGINES = Set.of("geometry", "slot");
     private static final Set<String> VALID_EXECUTIONS = Set.of("parallel", "sequential");
     private static final Set<String> VALID_PARKING_STATUSES = Set.of("NOT_PARKED", "PARKED", "WRONG_PARKING");
@@ -124,7 +142,10 @@ public class WookServiceV2 {
     private final ObjectWriter eventWriter;
     private final JsonMapper jsonMapper;
 
-    private final AnalysisOptions analysisOptions;
+    private final double baseTrackIntervalSec;
+    private final double baseOcrIntervalSec;
+    private final double baseParkingCheckIntervalSec;
+    private final double baseStopConfirmSec;
     private final int maxActiveSessions;
     private final int maxEventsPerSession;
 
@@ -135,7 +156,7 @@ public class WookServiceV2 {
     private final ConcurrentHashMap<AdminBranchKey, AnalysisSession> latestByOwner = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<AdminBranchKey, Object> ownerLocks = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, AnalysisSession> sessions = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<Long, ZoneLayout> layoutCache = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Long, CachedZoneLayout> layoutCache = new ConcurrentHashMap<>();
     private final AtomicInteger activeSessionCount = new AtomicInteger(0);
     private final AtomicBoolean shuttingDown = new AtomicBoolean(false);
 
@@ -163,8 +184,10 @@ public class WookServiceV2 {
                 .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
         this.eventWriter = jsonMapper.writer().without(SerializationFeature.INDENT_OUTPUT);
 
-        this.analysisOptions = new AnalysisOptions(
-                trackIntervalSec, ocrIntervalSec, parkingCheckIntervalSec, stopConfirmSec, stopConfirmSec);
+        this.baseTrackIntervalSec = trackIntervalSec;
+        this.baseOcrIntervalSec = ocrIntervalSec;
+        this.baseParkingCheckIntervalSec = parkingCheckIntervalSec;
+        this.baseStopConfirmSec = stopConfirmSec;
         this.maxActiveSessions = Math.max(1, maxActiveSessions);
         this.maxEventsPerSession = Math.max(2, maxEventsPerSession);
 
@@ -186,6 +209,23 @@ public class WookServiceV2 {
             String parkingEngine,
             String execution,
             boolean persist) {
+        return createSession(
+                loginUser, plateVideo, parkingVideo, zoneId, parkingEngine, execution, persist,
+                null, null, null, null);
+    }
+
+    public SessionAcceptedResponse createSession(
+            LoginUser loginUser,
+            MultipartFile plateVideo,
+            MultipartFile parkingVideo,
+            Long zoneId,
+            String parkingEngine,
+            String execution,
+            boolean persist,
+            String vehicleRetentionSecRaw,
+            String plateFrameStepRaw,
+            String plateLostFramesRaw,
+            String plateMaxOcrRunsRaw) {
         if (shuttingDown.get()) {
             throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "서버가 종료 중입니다.");
         }
@@ -194,6 +234,36 @@ public class WookServiceV2 {
         }
         String normalizedEngine = normalizeChoice(parkingEngine, VALID_ENGINES, "parkingEngine");
         String normalizedExecution = normalizeChoice(execution, VALID_EXECUTIONS, "execution");
+        double retentionSec = parseVehicleRetentionSec(vehicleRetentionSecRaw);
+        int plateFrameStep = parseIntOption(
+                plateFrameStepRaw, "plateFrameStep",
+                DEFAULT_PLATE_FRAME_STEP, MIN_PLATE_FRAME_STEP, MAX_PLATE_FRAME_STEP);
+        int plateLostFrames = parseIntOption(
+                plateLostFramesRaw, "plateLostFrames",
+                DEFAULT_PLATE_LOST_FRAMES, MIN_PLATE_LOST_FRAMES, MAX_PLATE_LOST_FRAMES);
+        int plateMaxOcrRuns = parseIntOption(
+                plateMaxOcrRunsRaw, "plateMaxOcrRuns",
+                DEFAULT_PLATE_MAX_OCR_RUNS, MIN_PLATE_MAX_OCR_RUNS, MAX_PLATE_MAX_OCR_RUNS);
+
+        SessionAnalysisOptions sessionOptions = new SessionAnalysisOptions(
+                retentionSec, plateFrameStep, plateLostFrames, plateMaxOcrRuns);
+        PlatePythonAnalysisOptions platePythonOptions = new PlatePythonAnalysisOptions(
+                baseTrackIntervalSec,
+                baseOcrIntervalSec,
+                baseParkingCheckIntervalSec,
+                baseStopConfirmSec,
+                baseStopConfirmSec,
+                plateFrameStep,
+                plateLostFrames,
+                plateMaxOcrRuns);
+        ParkingPythonAnalysisOptions parkingPythonOptions = new ParkingPythonAnalysisOptions(
+                baseTrackIntervalSec,
+                baseOcrIntervalSec,
+                baseParkingCheckIntervalSec,
+                baseStopConfirmSec,
+                baseStopConfirmSec,
+                retentionSec,
+                retentionSec);
 
         ZoneContextData zoneContext = persistenceService.loadAuthorizedZoneContext(loginUser, zoneId);
         AdminBranchKey ownerKey = new AdminBranchKey(zoneContext.adminId(), zoneContext.branchId());
@@ -234,6 +304,9 @@ public class WookServiceV2 {
                         normalizedEngine,
                         normalizedExecution,
                         persist,
+                        sessionOptions,
+                        platePythonOptions,
+                        parkingPythonOptions,
                         effectiveLayout,
                         plateTemp,
                         plateFilename,
@@ -252,6 +325,7 @@ public class WookServiceV2 {
                     startData.put("persist", persist);
                     startData.put("layout_reused", effectiveLayout != null);
                     startData.put("server_instance_id", serverInstanceId);
+                    startData.put("analysisOptions", sessionOptions);
                     newSession.emitSpringEvent("session_started", null, startData);
                 }
 
@@ -280,7 +354,7 @@ public class WookServiceV2 {
                     return false;
                 });
 
-                return new SessionAcceptedResponse(sessionId, "ACCEPTED", serverInstanceId);
+                return new SessionAcceptedResponse(sessionId, "ACCEPTED", serverInstanceId, sessionOptions);
             } catch (IOException e) {
                 throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR, "업로드 영상을 임시 저장하지 못했습니다.", e);
             } finally {
@@ -427,7 +501,20 @@ public class WookServiceV2 {
         AnalysisSession session = sessions.get(sessionId);
         Long ownerAdminId = session == null ? null : session.ownerAdminId;
         Long branchId = session == null ? null : session.branchId;
-        return persistenceService.getSessionRecordsFromDb(loginUser, sessionId, ownerAdminId, branchId);
+        Map<String, ConfidenceSnapshot> confidenceByVehicleId = Map.of();
+        if (session != null) {
+            synchronized (session.stateLock) {
+                Map<String, ConfidenceSnapshot> copy = new LinkedHashMap<>();
+                for (VehicleSlot slot : session.vehicleSlotsById.values()) {
+                    if (slot.confidence != null) {
+                        copy.put(slot.analysisVehicleId, slot.confidence);
+                    }
+                }
+                confidenceByVehicleId = copy;
+            }
+        }
+        return persistenceService.getSessionRecordsFromDb(
+                loginUser, sessionId, ownerAdminId, branchId, confidenceByVehicleId);
     }
 
     public VehicleSaveResponse saveVehicle(
@@ -576,7 +663,7 @@ public class WookServiceV2 {
                     vehicle.savedSeatId = outcome.seatId();
                     vehicle.saveStatus = outcome.saveStatus();
                     vehicle.saveReason = "LOG_ONLY".equals(outcome.saveStatus())
-                            ? "OCR_ERROR: 번호판 인식 실패로 분석 이력만 저장했습니다."
+                            ? "OCR_ERROR_MANUAL: 번호판 인식 실패로 분석 이력만 수동 저장했습니다."
                             : "OPERATIONAL_" + outcome.saveStatus() + "_OCCUPIED";
                     emitRecordSaved(
                             session,
@@ -697,23 +784,24 @@ public class WookServiceV2 {
                 session.sessionStartNanos = System.nanoTime();
             }
 
-            String optionsJson = writeJson(analysisOptions);
+            String plateOptionsJson = writeJson(session.platePythonOptions);
+            String parkingOptionsJson = writeJson(session.parkingPythonOptions);
             String contextJson = writeJson(new ParkingContext(
                     session.zoneId, session.zoneSeats, session.initialLayout));
 
             if ("sequential".equals(session.execution)) {
                 if (!session.canceled.get()) {
-                    runPlateStream(session, optionsJson);
+                    runPlateStream(session, plateOptionsJson);
                 }
                 if (!session.canceled.get()) {
-                    runParkingStream(session, contextJson, optionsJson);
+                    runParkingStream(session, contextJson, parkingOptionsJson);
                 }
             } else {
                 // 두 Python 분석 요청을 서로 독립적인 비동기 작업으로 즉시 동시 시작한다.
                 CompletableFuture<Void> plateFuture = CompletableFuture.runAsync(
-                        () -> runPlateStream(session, optionsJson), streamExecutor);
+                        () -> runPlateStream(session, plateOptionsJson), streamExecutor);
                 CompletableFuture<Void> parkingFuture = CompletableFuture.runAsync(
-                        () -> runParkingStream(session, contextJson, optionsJson), streamExecutor);
+                        () -> runParkingStream(session, contextJson, parkingOptionsJson), streamExecutor);
                 session.plateFuture = plateFuture;
                 session.parkingFuture = parkingFuture;
                 CompletableFuture.allOf(plateFuture, parkingFuture).join();
@@ -979,25 +1067,29 @@ public class WookServiceV2 {
                 session.firstEventNanos = nowNanos;
             }
 
-            session.emitForwardedEvent(source, seq, type, videoTimeSec, data);
-
             switch (type) {
-                case "plate_result" -> handlePlateResult(session, seq, videoTimeSec, data);
-                case "vehicle_entered" -> handleVehicleEntered(session, videoTimeSec, data);
-                case "parking_changed" -> handleParkingChanged(session, videoTimeSec, data);
+                case "plate_result" -> handlePlateResult(session, source, seq, videoTimeSec, data);
+                case "vehicle_entered" -> handleVehicleEntered(session, source, seq, videoTimeSec, data);
+                case "parking_changed" -> handleParkingChanged(session, source, seq, videoTimeSec, data);
                 case "layout_ready" -> {
+                    session.emitForwardedEvent(source, seq, type, videoTimeSec, data);
                     if (!handleLayoutReady(session, data)) {
                         markSourceStatus(session, source, "FAILED");
                         return StreamAction.FAILED;
                     }
                 }
-                case "metrics" -> session.pythonMetrics.put(source, data);
+                case "metrics" -> {
+                    session.emitForwardedEvent(source, seq, type, videoTimeSec, data);
+                    session.pythonMetrics.put(source, data);
+                }
                 case "source_complete" -> {
+                    session.emitForwardedEvent(source, seq, type, videoTimeSec, data);
                     // source_complete 요약으로 차량이나 번호판을 다시 큐에 넣지 않는다.
                     markSourceStatus(session, source, "COMPLETED");
                     return StreamAction.COMPLETED;
                 }
                 case "error" -> {
+                    session.emitForwardedEvent(source, seq, type, videoTimeSec, data);
                     String stage = data.path("stage").asString(source);
                     String code = data.path("code").asString("PYTHON_ERROR");
                     String message = data.path("message").asString("Python 분석 오류");
@@ -1011,13 +1103,15 @@ public class WookServiceV2 {
                 }
                 default -> {
                     // 알 수 없는 부가 이벤트는 전달만 하고 상태는 유지한다.
+                    session.emitForwardedEvent(source, seq, type, videoTimeSec, data);
                 }
             }
             return StreamAction.CONTINUE;
         }
     }
 
-    private void handlePlateResult(AnalysisSession session, long seq, Double videoTimeSec, JsonNode data) {
+    private void handlePlateResult(
+            AnalysisSession session, String source, long seq, Double videoTimeSec, JsonNode data) {
         JsonNode orderNode = data.path("entry_order");
         int entryOrder = orderNode.isIntegralNumber() && orderNode.asInt() >= 1
                 ? orderNode.asInt()
@@ -1029,6 +1123,8 @@ public class WookServiceV2 {
         if (!session.seenPlateDetectionKeys.add(dedupeKey)) {
             return;
         }
+
+        session.emitForwardedEvent(source, seq, "plate_result", videoTimeSec, data);
 
         JsonNode plateNode = data.path("plate");
         String rawPlate = (plateNode.isNull() || plateNode.isMissingNode()) ? null : plateNode.asString(null);
@@ -1043,26 +1139,31 @@ public class WookServiceV2 {
             normalizedPlate = null;
         }
 
+        ConfidenceSnapshot plateConfidence = parseConfidence(data.path("confidence"));
         PlateQueueItem plateItem = new PlateQueueItem(
                 detectionId != null ? detectionId : "plate-" + entryOrder + "-" + seq,
                 entryOrder,
                 normalizedPlate,
                 ocrStatus,
-                videoTimeSec);
+                videoTimeSec,
+                plateConfidence);
         session.plateResults.add(plateItem);
         session.plateQueue.addLast(plateItem);
 
         if (session.vehicleQueue.isEmpty()) {
-            emitMatchResult(session, entryOrder, null, null, normalizedPlate, ocrStatus, "PENDING", videoTimeSec);
+            emitMatchResult(
+                    session, entryOrder, null, null, normalizedPlate, ocrStatus, "PENDING", videoTimeSec, plateConfidence);
             return;
         }
 
         drainMatchQueues(session, videoTimeSec);
     }
 
-    private void handleVehicleEntered(AnalysisSession session, Double videoTimeSec, JsonNode data) {
+    private void handleVehicleEntered(
+            AnalysisSession session, String source, long seq, Double videoTimeSec, JsonNode data) {
         String analysisVehicleId = extractOptionalId(data, "analysis_vehicle_id");
         if (analysisVehicleId == null || analysisVehicleId.isBlank()) {
+            session.emitForwardedEvent(source, seq, "vehicle_entered", videoTimeSec, data);
             recordSpringError(session, "parking", "INVALID_VEHICLE_ENTERED",
                     "vehicle_entered의 analysis_vehicle_id가 비어 있습니다.", false);
             return;
@@ -1072,6 +1173,8 @@ public class WookServiceV2 {
             return;
         }
 
+        session.emitForwardedEvent(source, seq, "vehicle_entered", videoTimeSec, data);
+
         JsonNode orderNode = data.path("entry_order");
         int entryOrder = orderNode.isIntegralNumber() && orderNode.asInt() >= 1
                 ? orderNode.asInt()
@@ -1079,9 +1182,10 @@ public class WookServiceV2 {
 
         // Python car_seg/ByteTrack은 initial_track_id를 정수(int)로 송신하므로 정수·문자열을 모두 안전하게 수용한다.
         String initialTrackId = extractOptionalId(data, "initial_track_id");
+        ConfidenceSnapshot vehicleConfidence = parseConfidence(data.path("confidence"));
 
         VehicleSlot vehicle = new VehicleSlot(
-                session.sessionId, entryOrder, analysisVehicleId, initialTrackId, videoTimeSec);
+                session.sessionId, entryOrder, analysisVehicleId, initialTrackId, videoTimeSec, vehicleConfidence);
         session.vehicleList.add(vehicle);
         session.vehicleSlotsById.put(analysisVehicleId, vehicle);
         session.vehicleQueue.addLast(vehicle);
@@ -1089,11 +1193,13 @@ public class WookServiceV2 {
         PendingParkingEvent buffered = session.pendingParkingByVehicleId.remove(analysisVehicleId);
         if (buffered != null) {
             applyParkingUpdateToVehicle(session, vehicle, buffered.version, buffered.parkingStatus,
-                    buffered.seatIds, buffered.seatNos, buffered.videoTimeSec, false);
+                    buffered.seatIds, buffered.seatNos, buffered.videoTimeSec, buffered.confidence, false);
         }
 
         if (session.plateQueue.isEmpty()) {
-            emitMatchResult(session, entryOrder, analysisVehicleId, initialTrackId, null, null, "PENDING", videoTimeSec);
+            emitMatchResult(
+                    session, entryOrder, analysisVehicleId, initialTrackId, null, null, "PENDING",
+                    videoTimeSec, vehicle.confidence);
             return;
         }
 
@@ -1113,13 +1219,15 @@ public class WookServiceV2 {
         }
     }
 
-    private void handleParkingChanged(AnalysisSession session, Double videoTimeSec, JsonNode data) {
+    private void handleParkingChanged(
+            AnalysisSession session, String source, long seq, Double videoTimeSec, JsonNode data) {
         String analysisVehicleId = extractOptionalId(data, "analysis_vehicle_id");
         JsonNode versionNode = data.path("version");
         String parkingStatus = data.path("parking_status").asString("").trim().toUpperCase(Locale.ROOT);
         if (analysisVehicleId == null || analysisVehicleId.isBlank()
                 || !versionNode.isIntegralNumber() || versionNode.asInt() < 1
                 || !VALID_PARKING_STATUSES.contains(parkingStatus)) {
+            session.emitForwardedEvent(source, seq, "parking_changed", videoTimeSec, data);
             recordSpringError(session, "parking", "INVALID_PARKING_CHANGED",
                     "parking_changed 이벤트 형식이 올바르지 않습니다.", false);
             return;
@@ -1127,6 +1235,7 @@ public class WookServiceV2 {
         int version = versionNode.asInt();
         List<Long> seatIds = readLongArray(data.path("seat_ids"));
         List<String> seatNos = readStringArray(data.path("seat_nos"));
+        ConfidenceSnapshot parkingConfidence = parseConfidence(data.path("confidence"));
 
         if (session.firstParkingNanos == null && session.sessionStartNanos != null) {
             session.firstParkingNanos = System.nanoTime();
@@ -1136,14 +1245,24 @@ public class WookServiceV2 {
         if (vehicle == null) {
             PendingParkingEvent existing = session.pendingParkingByVehicleId.get(analysisVehicleId);
             if (existing == null || version > existing.version) {
+                session.emitForwardedEvent(source, seq, "parking_changed", videoTimeSec, data);
+                ConfidenceSnapshot mergedPending = existing == null
+                        ? parkingConfidence
+                        : mergeParkingConfidence(existing.confidence, parkingConfidence);
                 session.pendingParkingByVehicleId.put(analysisVehicleId,
-                        new PendingParkingEvent(version, parkingStatus, seatIds, seatNos, videoTimeSec));
+                        new PendingParkingEvent(version, parkingStatus, seatIds, seatNos, videoTimeSec, mergedPending));
             }
             return;
         }
 
+        if (version <= vehicle.latestVersion) {
+            return;
+        }
+
+        session.emitForwardedEvent(source, seq, "parking_changed", videoTimeSec, data);
         // 후속 parking_changed는 기존 차량 상태만 갱신하며 큐에 다시 넣거나 번호판을 재소비하지 않는다.
-        applyParkingUpdateToVehicle(session, vehicle, version, parkingStatus, seatIds, seatNos, videoTimeSec, true);
+        applyParkingUpdateToVehicle(
+                session, vehicle, version, parkingStatus, seatIds, seatNos, videoTimeSec, parkingConfidence, true);
     }
 
     private void applyParkingUpdateToVehicle(
@@ -1154,10 +1273,12 @@ public class WookServiceV2 {
             List<Long> seatIds,
             List<String> seatNos,
             Double videoTimeSec,
+            ConfidenceSnapshot parkingConfidence,
             boolean triggerPersist) {
         if (version <= vehicle.latestVersion) {
             return;
         }
+        vehicle.confidence = mergeParkingConfidence(vehicle.confidence, parkingConfidence);
 
         try {
             ValidatedSeatSelection validated = WookPersistenceV2Service.validateParkingSeats(
@@ -1195,7 +1316,7 @@ public class WookServiceV2 {
             persistOrSkipMatchedVehicle(session, vehicle, videoTimeSec);
         } else if ("OCR_ERROR".equals(vehicle.matchStatus)) {
             persistOrSkipLogOnly(session, vehicle,
-                    "OCR_ERROR: 번호판 판독 불가로 분석 로그만 저장했습니다.", null, videoTimeSec);
+                    "OCR_ERROR_AUTO: 번호판 판독 불가로 분석 로그만 자동 저장했습니다.", null, videoTimeSec);
         }
     }
 
@@ -1213,6 +1334,7 @@ public class WookServiceV2 {
         vehicle.plate = plateItem.plate;
         vehicle.ocrStatus = plateItem.ocrStatus;
         vehicle.matchStatus = "OK".equals(plateItem.ocrStatus) ? "MATCHED" : "OCR_ERROR";
+        vehicle.confidence = mergeMatchedConfidence(vehicle.confidence, plateItem.confidence);
         session.matchedCount++;
 
         if (session.firstMatchNanos == null && session.sessionStartNanos != null) {
@@ -1220,7 +1342,7 @@ public class WookServiceV2 {
         }
 
         emitMatchResult(session, vehicle.entryOrder, vehicle.analysisVehicleId, vehicle.initialTrackId,
-                vehicle.plate, vehicle.ocrStatus, vehicle.matchStatus, videoTimeSec);
+                vehicle.plate, vehicle.ocrStatus, vehicle.matchStatus, videoTimeSec, vehicle.confidence);
 
         if (vehicle.seatValidationError != null) {
             recordSeatMismatchFailure(session, vehicle, "SEAT_MISMATCH: " + vehicle.seatValidationError, videoTimeSec);
@@ -1231,7 +1353,7 @@ public class WookServiceV2 {
             persistOrSkipMatchedVehicle(session, vehicle, videoTimeSec);
         } else {
             persistOrSkipLogOnly(session, vehicle,
-                    "OCR_ERROR: 번호판 판독 불가로 분석 로그만 저장했습니다.", null, videoTimeSec);
+                    "OCR_ERROR_AUTO: 번호판 판독 불가로 분석 로그만 자동 저장했습니다.", null, videoTimeSec);
         }
     }
 
@@ -1242,19 +1364,27 @@ public class WookServiceV2 {
             session.currentLayout = validated;
             if (session.persist) {
                 long dbStart = System.nanoTime();
+                long savedRevision;
                 try {
-                    persistenceService.saveZoneLayout(session.zoneId, validated);
+                    savedRevision = persistenceService.saveZoneLayout(
+                            session.zoneId, session.layoutRevision, validated);
                 } finally {
                     session.dbTotalNanos += (System.nanoTime() - dbStart);
                     session.dbWriteCount++;
                 }
-                layoutCache.put(session.zoneId, validated);
+                session.layoutRevision = savedRevision;
+                layoutCache.put(session.zoneId, new CachedZoneLayout(savedRevision, validated));
             }
             return true;
         } catch (IllegalArgumentException mismatch) {
             // 주차 소스만 실패 종료하고 번호판 소스는 계속 수신한다.
             recordSpringError(session, "layout", "LAYOUT_MISMATCH", mismatch.getMessage(), true);
             return false;
+        } catch (WookV2ApiException conflict) {
+            // 다른 작업(사진 배치 교체 등)이 이미 최신 배치를 저장한 경우 덮어쓰지 않고 오래된 캐시도 비운다.
+            layoutCache.remove(session.zoneId);
+            recordSpringError(session, "layout", conflict.getCode(), conflict.getMessage(), false);
+            return true;
         } catch (RuntimeException dbFailure) {
             recordSpringError(session, "layout", "LAYOUT_SAVE_FAILED",
                     "주차면 레이아웃 저장 실패: " + conciseError(dbFailure), false);
@@ -1457,14 +1587,14 @@ public class WookServiceV2 {
             while (!session.plateQueue.isEmpty()) {
                 PlateQueueItem plate = session.plateQueue.pollFirst();
                 emitMatchResult(session, plate.entryOrder, null, null, plate.plate, plate.ocrStatus,
-                        "UNMATCHED", plate.videoTimeSec);
+                        "UNMATCHED", plate.videoTimeSec, plate.confidence);
             }
             while (!session.vehicleQueue.isEmpty()) {
                 VehicleSlot vehicle = session.vehicleQueue.pollFirst();
                 if (!vehicle.matchConfirmed) {
                     vehicle.matchStatus = "UNMATCHED";
                     emitMatchResult(session, vehicle.entryOrder, vehicle.analysisVehicleId, vehicle.initialTrackId,
-                            null, null, "UNMATCHED", vehicle.lastVideoTimeSec);
+                            null, null, "UNMATCHED", vehicle.lastVideoTimeSec, vehicle.confidence);
                     persistOrSkipLogOnly(session, vehicle,
                             "UNMATCHED: 대응 번호판 결과가 없어 분석 로그만 저장했습니다.", null, vehicle.lastVideoTimeSec);
                 }
@@ -1578,7 +1708,8 @@ public class WookServiceV2 {
             String plate,
             String ocrStatus,
             String matchStatus,
-            Double videoTimeSec) {
+            Double videoTimeSec,
+            ConfidenceSnapshot confidence) {
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("entry_order", entryOrder);
         data.put("analysis_vehicle_id", analysisVehicleId);
@@ -1586,6 +1717,7 @@ public class WookServiceV2 {
         data.put("plate", plate);
         data.put("ocr_status", ocrStatus);
         data.put("match_status", matchStatus);
+        data.put("confidence", confidence);
         session.emitSpringEvent("match_result", videoTimeSec, data);
     }
 
@@ -1609,13 +1741,16 @@ public class WookServiceV2 {
     }
 
     private ZoneLayout resolveLayout(ZoneContextData zoneContext) {
-        ZoneLayout cached = layoutCache.get(zoneContext.zoneId());
-        if (cached != null && isLayoutValidForSeats(cached, zoneContext.zoneId(), zoneContext.seatsById())) {
-            return cached;
-        }
+        long dbRevision = zoneContext.layoutRevision();
         if (zoneContext.storedLayout() != null) {
-            layoutCache.put(zoneContext.zoneId(), zoneContext.storedLayout());
+            layoutCache.put(zoneContext.zoneId(), new CachedZoneLayout(dbRevision, zoneContext.storedLayout()));
             return zoneContext.storedLayout();
+        }
+        CachedZoneLayout cached = layoutCache.get(zoneContext.zoneId());
+        if (cached != null
+                && cached.revision() == dbRevision
+                && isLayoutValidForSeats(cached.layout(), zoneContext.zoneId(), zoneContext.seatsById())) {
+            return cached.layout();
         }
         layoutCache.remove(zoneContext.zoneId());
         return null;
@@ -1677,6 +1812,71 @@ public class WookServiceV2 {
         }
     }
 
+    private static ConfidenceSnapshot parseConfidence(JsonNode node) {
+        if (node == null || !node.isObject()) {
+            return null;
+        }
+        Double vehicleDetection = parseUnitInterval(node.path("vehicle_detection"));
+        Double plateDetection = parseUnitInterval(node.path("plate_detection"));
+        Double ocrVoteAgreement = parseUnitInterval(node.path("ocr_vote_agreement"));
+        if (vehicleDetection == null && plateDetection == null && ocrVoteAgreement == null) {
+            return null;
+        }
+        return new ConfidenceSnapshot(vehicleDetection, plateDetection, ocrVoteAgreement);
+    }
+
+    private static Double parseUnitInterval(JsonNode node) {
+        if (node == null || node.isMissingNode() || node.isNull() || !node.isNumber()) {
+            return null;
+        }
+        double value = node.asDouble();
+        if (!Double.isFinite(value) || value < 0.0 || value > 1.0) {
+            return null;
+        }
+        return value;
+    }
+
+    private static ConfidenceSnapshot mergeMatchedConfidence(
+            ConfidenceSnapshot vehicleConfidence, ConfidenceSnapshot plateConfidence) {
+        if (vehicleConfidence == null && plateConfidence == null) {
+            return null;
+        }
+        Double vehicleDetection = firstNonNull(
+                vehicleConfidence == null ? null : vehicleConfidence.vehicleDetection(),
+                plateConfidence == null ? null : plateConfidence.vehicleDetection());
+        Double plateDetection = firstNonNull(
+                plateConfidence == null ? null : plateConfidence.plateDetection(),
+                vehicleConfidence == null ? null : vehicleConfidence.plateDetection());
+        Double ocrVoteAgreement = firstNonNull(
+                plateConfidence == null ? null : plateConfidence.ocrVoteAgreement(),
+                vehicleConfidence == null ? null : vehicleConfidence.ocrVoteAgreement());
+        if (vehicleDetection == null && plateDetection == null && ocrVoteAgreement == null) {
+            return null;
+        }
+        return new ConfidenceSnapshot(vehicleDetection, plateDetection, ocrVoteAgreement);
+    }
+
+    private static ConfidenceSnapshot mergeParkingConfidence(
+            ConfidenceSnapshot existing, ConfidenceSnapshot incoming) {
+        if (incoming == null) {
+            return existing;
+        }
+        if (existing == null) {
+            return incoming;
+        }
+        Double vehicleDetection = firstNonNull(incoming.vehicleDetection(), existing.vehicleDetection());
+        Double plateDetection = firstNonNull(existing.plateDetection(), incoming.plateDetection());
+        Double ocrVoteAgreement = firstNonNull(existing.ocrVoteAgreement(), incoming.ocrVoteAgreement());
+        if (vehicleDetection == null && plateDetection == null && ocrVoteAgreement == null) {
+            return null;
+        }
+        return new ConfidenceSnapshot(vehicleDetection, plateDetection, ocrVoteAgreement);
+    }
+
+    private static Double firstNonNull(Double primary, Double fallback) {
+        return primary != null ? primary : fallback;
+    }
+
     private static String extractOptionalId(JsonNode data, String... keys) {
         for (String key : keys) {
             JsonNode node = data.path(key);
@@ -1736,6 +1936,66 @@ public class WookServiceV2 {
                 // 임시 파일 정리 실패는 흐름을 중단시키지 않는다.
             }
         }
+    }
+
+    private static double parseVehicleRetentionSec(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return DEFAULT_VEHICLE_RETENTION_SEC;
+        }
+        String trimmed = raw.trim();
+        if (!DECIMAL_PATTERN.matcher(trimmed).matches()) {
+            throw new WookV2ApiException(
+                    HttpStatus.BAD_REQUEST,
+                    "INVALID_ANALYSIS_OPTIONS",
+                    "vehicleRetentionSec는 1.2 이상 3.0 이하의 숫자여야 합니다.");
+        }
+        double value;
+        try {
+            value = Double.parseDouble(trimmed);
+        } catch (NumberFormatException e) {
+            throw new WookV2ApiException(
+                    HttpStatus.BAD_REQUEST,
+                    "INVALID_ANALYSIS_OPTIONS",
+                    "vehicleRetentionSec는 1.2 이상 3.0 이하의 숫자여야 합니다.");
+        }
+        if (!Double.isFinite(value)
+                || value < MIN_VEHICLE_RETENTION_SEC
+                || value > MAX_VEHICLE_RETENTION_SEC) {
+            throw new WookV2ApiException(
+                    HttpStatus.BAD_REQUEST,
+                    "INVALID_ANALYSIS_OPTIONS",
+                    "vehicleRetentionSec는 1.2 이상 3.0 이하의 숫자여야 합니다.");
+        }
+        return value;
+    }
+
+    private static int parseIntOption(String raw, String fieldName, int defaultValue, int min, int max) {
+        if (raw == null || raw.isBlank()) {
+            return defaultValue;
+        }
+        String trimmed = raw.trim();
+        if (!INTEGER_PATTERN.matcher(trimmed).matches()) {
+            throw new WookV2ApiException(
+                    HttpStatus.BAD_REQUEST,
+                    "INVALID_ANALYSIS_OPTIONS",
+                    fieldName + "는 " + min + " 이상 " + max + " 이하의 정수여야 합니다.");
+        }
+        int value;
+        try {
+            value = Integer.parseInt(trimmed);
+        } catch (NumberFormatException e) {
+            throw new WookV2ApiException(
+                    HttpStatus.BAD_REQUEST,
+                    "INVALID_ANALYSIS_OPTIONS",
+                    fieldName + "는 " + min + " 이상 " + max + " 이하의 정수여야 합니다.");
+        }
+        if (value < min || value > max) {
+            throw new WookV2ApiException(
+                    HttpStatus.BAD_REQUEST,
+                    "INVALID_ANALYSIS_OPTIONS",
+                    fieldName + "는 " + min + " 이상 " + max + " 이하의 정수여야 합니다.");
+        }
+        return value;
     }
 
     private static String normalizeChoice(String value, Set<String> allowed, String fieldName) {
@@ -1858,31 +2118,47 @@ public class WookServiceV2 {
     private record AdminBranchKey(Long adminId, Long branchId) {
     }
 
+    private record CachedZoneLayout(long revision, ZoneLayout layout) {
+    }
+
     private static final class PlateQueueItem {
         final String detectionId;
         final int entryOrder;
         final String plate;
         final String ocrStatus;
         final Double videoTimeSec;
+        final ConfidenceSnapshot confidence;
         boolean matched;
         String matchedAnalysisVehicleId;
 
-        PlateQueueItem(String detectionId, int entryOrder, String plate, String ocrStatus, Double videoTimeSec) {
+        PlateQueueItem(
+                String detectionId,
+                int entryOrder,
+                String plate,
+                String ocrStatus,
+                Double videoTimeSec,
+                ConfidenceSnapshot confidence) {
             this.detectionId = detectionId;
             this.entryOrder = entryOrder;
             this.plate = plate;
             this.ocrStatus = ocrStatus;
             this.videoTimeSec = videoTimeSec;
+            this.confidence = confidence;
         }
 
         PlateSlotSnapshot toSnapshot() {
             return new PlateSlotSnapshot(
-                    detectionId, entryOrder, plate, ocrStatus, matched, matchedAnalysisVehicleId, videoTimeSec);
+                    detectionId, entryOrder, plate, ocrStatus, matched, matchedAnalysisVehicleId, videoTimeSec, confidence);
         }
     }
 
     private record PendingParkingEvent(
-            int version, String parkingStatus, List<Long> seatIds, List<String> seatNos, Double videoTimeSec) {
+            int version,
+            String parkingStatus,
+            List<Long> seatIds,
+            List<String> seatNos,
+            Double videoTimeSec,
+            ConfidenceSnapshot confidence) {
     }
 
     private static final class VehicleSlot {
@@ -1910,18 +2186,21 @@ public class WookServiceV2 {
         String seatValidationError;
         String lastPersistedStateKey;
         Double lastVideoTimeSec;
+        ConfidenceSnapshot confidence;
 
         VehicleSlot(
                 String sessionId,
                 int entryOrder,
                 String analysisVehicleId,
                 String initialTrackId,
-                Double videoTimeSec) {
+                Double videoTimeSec,
+                ConfidenceSnapshot confidence) {
             this.sessionId = sessionId;
             this.entryOrder = entryOrder;
             this.analysisVehicleId = analysisVehicleId;
             this.initialTrackId = initialTrackId;
             this.lastVideoTimeSec = videoTimeSec;
+            this.confidence = confidence;
         }
 
         VehicleSlotSnapshot toSnapshot() {
@@ -1945,7 +2224,8 @@ public class WookServiceV2 {
                     vehicleId,
                     saveStatus,
                     saveReason,
-                    lastVideoTimeSec);
+                    lastVideoTimeSec,
+                    confidence);
         }
     }
 
@@ -1961,6 +2241,9 @@ public class WookServiceV2 {
         final String parkingEngine;
         final String execution;
         final boolean persist;
+        final SessionAnalysisOptions analysisOptions;
+        final PlatePythonAnalysisOptions platePythonOptions;
+        final ParkingPythonAnalysisOptions parkingPythonOptions;
         final ZoneLayout initialLayout;
         final Path plateTempFile;
         final String plateFilename;
@@ -2010,6 +2293,7 @@ public class WookServiceV2 {
         volatile long completedNanos = 0;
 
         ZoneLayout currentLayout;
+        long layoutRevision;
         LocalDateTime completedAt;
         boolean plateCompleted;
         boolean parkingCompleted;
@@ -2037,6 +2321,9 @@ public class WookServiceV2 {
                 String parkingEngine,
                 String execution,
                 boolean persist,
+                SessionAnalysisOptions analysisOptions,
+                PlatePythonAnalysisOptions platePythonOptions,
+                ParkingPythonAnalysisOptions parkingPythonOptions,
                 ZoneLayout initialLayout,
                 Path plateTempFile,
                 String plateFilename,
@@ -2056,8 +2343,12 @@ public class WookServiceV2 {
             this.parkingEngine = parkingEngine;
             this.execution = execution;
             this.persist = persist;
+            this.analysisOptions = analysisOptions;
+            this.platePythonOptions = platePythonOptions;
+            this.parkingPythonOptions = parkingPythonOptions;
             this.initialLayout = initialLayout;
             this.currentLayout = initialLayout;
+            this.layoutRevision = zoneContext.layoutRevision();
             this.plateTempFile = plateTempFile;
             this.plateFilename = plateFilename;
             this.plateMediaType = plateMediaType;
@@ -2241,7 +2532,8 @@ public class WookServiceV2 {
                     plates,
                     vehicles,
                     List.copyOf(errors),
-                    buildMetrics());
+                    buildMetrics(),
+                    analysisOptions);
         }
     }
 }

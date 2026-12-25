@@ -14,11 +14,20 @@ import java.util.Optional;
 
 public interface SeatRepository extends JpaRepository<SeatEntity, Long> {
 
-    List<SeatEntity> findAllByZone_ZoneId(Long zoneId);
+    @Query("select s from SeatEntity s where s.zone.zoneId = :zoneId and s.retiredAt is null")
+    List<SeatEntity> findAllByZone_ZoneId(@Param("zoneId") Long zoneId);
 
-    List<SeatEntity> findAllByZone_Floor_FloorId(Long floorId);
+    @Query("select s from SeatEntity s where s.zone.floor.floorId = :floorId and s.retiredAt is null")
+    List<SeatEntity> findAllByZone_Floor_FloorId(@Param("floorId") Long floorId);
 
-    boolean existsByZone_ZoneIdAndSeatNo(Long zoneId, String seatNo);
+    @Query("""
+            select case when count(s) > 0 then true else false end
+            from SeatEntity s
+            where s.zone.zoneId = :zoneId
+              and s.seatNo = :seatNo
+              and s.retiredAt is null
+            """)
+    boolean existsByZone_ZoneIdAndSeatNo(@Param("zoneId") Long zoneId, @Param("seatNo") String seatNo);
 
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("""
