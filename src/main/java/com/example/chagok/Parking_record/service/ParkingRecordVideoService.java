@@ -45,7 +45,11 @@ public class ParkingRecordVideoService {
         HttpClient httpClient = HttpClient.newBuilder()
                 .connectTimeout(Duration.ofSeconds(3))
                 .build();
-        this.streamClient = httpClient;
+        // 스트리밍은 HTTP/1.1로 고정 (HTTP/2 업그레이드 시도 때문에 한 줄씩 늦게 오는 것 방지)
+        this.streamClient = HttpClient.newBuilder()
+                .version(HttpClient.Version.HTTP_1_1)
+                .connectTimeout(Duration.ofSeconds(3))
+                .build();
         this.baseUrl = baseUrl.endsWith("/") ? baseUrl.substring(0, baseUrl.length() - 1) : baseUrl;
         var requestFactory = new JdkClientHttpRequestFactory(httpClient);
         requestFactory.setReadTimeout(Duration.ofMinutes(2));
@@ -130,10 +134,10 @@ public class ParkingRecordVideoService {
             response.setStatus(HttpServletResponse.SC_OK);
             response.setContentType("application/x-ndjson");
             response.setCharacterEncoding("UTF-8");
-            response.setHeader("Cache-Control", "no-cache");
+            response.setHeader("Cache-Control", "no-cache, no-transform");
             response.setHeader("X-Accel-Buffering", "no"); // 중간 프록시가 모아서 보내지 않게
             OutputStream out = response.getOutputStream();
-            out.flush(); // 헤더를 먼저 보내서 화면이 바로 기다리기 시작
+            response.flushBuffer(); // 헤더를 먼저 보내서 화면이 바로 기다리기 시작
 
             Iterator<String> it = lines.iterator();
             while (it.hasNext()) {
@@ -142,7 +146,7 @@ public class ParkingRecordVideoService {
                     continue;
                 }
                 out.write((line + "\n").getBytes(StandardCharsets.UTF_8));
-                out.flush(); // 한 대 확정될 때마다 바로 전달
+                response.flushBuffer(); // 한 대 확정될 때마다 바로 전달
             }
         } catch (IOException | UncheckedIOException disconnected) {
             // 화면이 닫히거나 번호판 서버 연결이 끊기면 전달을 멈춤

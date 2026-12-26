@@ -186,6 +186,8 @@ class VehicleMatchAnalyzeTest {
                 "--spring.jpa.database-platform=org.hibernate.dialect.PostgreSQLDialect",
                 "--spring.sql.init.mode=never",
                 "--app.plate-api.base-url=" + pythonBaseUrl(),
+                "--app.web.base-url=http://127.0.0.1:1",
+                "--spring.mail.host=127.0.0.1", "--spring.mail.username=",
                 "--jwt.secret=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "--jwt.expiration-ms=300000")) {
             assertThat(main.getBeanNamesForType(StreamTestApplication.class)).isEmpty();
             assertThat(main.getBean(AdminRepository.class)).isNotNull();

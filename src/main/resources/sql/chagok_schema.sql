@@ -43,6 +43,8 @@ CREATE TABLE admin (
     login_id VARCHAR(50) NOT NULL UNIQUE,
     password VARCHAR(255) NOT NULL,
     updated_at TIMESTAMP(6) WITHOUT TIME ZONE NOT NULL,
+    report_email VARCHAR(100),
+    report_mail_enabled BOOLEAN NOT NULL DEFAULT FALSE,
     CONSTRAINT fk_admin_branch FOREIGN KEY (branch_id) REFERENCES branch (branch_id)
 );
 

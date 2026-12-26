@@ -19,4 +19,7 @@ public interface AdminRepository extends JpaRepository<AdminEntity, Long> {
 
     // 한 지점의 관리자 전체 (알림 받을 사람 찾기)
     List<AdminEntity> findAllByBranch_BranchId(Long branchId);
+
+    // 주간 보고서 자동 전송을 켜 둔 관리자 전체
+    List<AdminEntity> findAllByReportMailEnabledTrue();
 }

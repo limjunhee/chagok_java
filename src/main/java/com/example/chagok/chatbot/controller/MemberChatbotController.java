@@ -45,13 +45,13 @@ public class MemberChatbotController {
 
     // 대화방 하나의 대화 기록
     @GetMapping("/rooms/{roomId}")
-    public ObjectNode room(@AuthenticationPrincipal LoginUser user, @PathVariable String roomId) {
+    public ObjectNode room(@AuthenticationPrincipal LoginUser user, @PathVariable("roomId") String roomId) {
         return chatbot.memberRoom(activeMemberId(user), roomId);
     }
 
     // 대화방 전체 삭제 (성공 시 204)
     @DeleteMapping("/rooms/{roomId}")
-    public ResponseEntity<Void> deleteRoom(@AuthenticationPrincipal LoginUser user, @PathVariable String roomId) {
+    public ResponseEntity<Void> deleteRoom(@AuthenticationPrincipal LoginUser user, @PathVariable("roomId") String roomId) {
         chatbot.deleteMemberRoom(activeMemberId(user), roomId);
         return ResponseEntity.noContent().build();
     }
@@ -59,7 +59,7 @@ public class MemberChatbotController {
     // 특정 질문과 그 답변만 삭제 (성공 시 204)
     @DeleteMapping("/rooms/{roomId}/messages/{messageId}")
     public ResponseEntity<Void> deleteMessage(@AuthenticationPrincipal LoginUser user,
-            @PathVariable String roomId, @PathVariable String messageId) {
+            @PathVariable("roomId") String roomId, @PathVariable("messageId") String messageId) {
         chatbot.deleteMemberMessage(activeMemberId(user), roomId, messageId);
         return ResponseEntity.noContent().build();
     }

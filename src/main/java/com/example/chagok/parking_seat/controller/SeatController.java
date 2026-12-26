@@ -37,9 +37,9 @@ public class SeatController {
     // 주차면 저장 버튼에서 보낸 인식 번호 목록을 받아 한 구역 단위로 일괄 등록합니다.
     // 서비스가 확정한 층·구역과 저장 후 구역의 주차면 목록을 반환합니다.
     @PostMapping("/parking/seats/recognized")
-    public RecognizedSeatSaveResult saveRecognizedSeats(@RequestBody RecognizedSeatsRequest request) {
+    public RecognizedSeatSaveResult saveRecognizedSeats(@AuthenticationPrincipal LoginUser loginUser, @RequestBody RecognizedSeatsRequest request) {
         return seatService.saveRecognizedSeats(
-                request.branchId(), request.floorName(), request.floorOrder(), request.zoneName(), request.seatNos());
+                loginUser, request.branchId(), request.floorName(), request.floorOrder(), request.zoneName(), request.seatNos());
     }
 
     // 저장된 주차면 버튼은 지점·층 이름·구역명으로 해당 구역의 DB 목록을 조회합니다.

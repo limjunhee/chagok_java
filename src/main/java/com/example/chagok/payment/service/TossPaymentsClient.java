@@ -29,7 +29,7 @@ public class TossPaymentsClient {
     public TossPaymentsClient(@Value("${app.toss.secret-key}") String secretKey,
             @Value("${app.toss.confirm-url:https://api.tosspayments.com/v1/payments/confirm}") String confirmUrl,
             @Value("${app.toss.api-url:https://api.tosspayments.com/v1/payments}") String apiUrl,
-            @Value("${app.toss.mock:true}") boolean mock) {
+            @Value("${app.toss.mock:false}") boolean mock) {
         // 인증: "시크릿키:" 를 Base64로 인코딩한 Basic 인증 (콜론 뒤 비밀번호는 비움)
         String auth = Base64.getEncoder().encodeToString((secretKey + ":").getBytes(StandardCharsets.UTF_8));
 
