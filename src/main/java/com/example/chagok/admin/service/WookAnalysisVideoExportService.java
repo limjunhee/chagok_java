@@ -150,6 +150,14 @@ public class WookAnalysisVideoExportService {
      * - 메모리 기반 입차(entry) 세션의 READY 내보내기 및 만료/파일 유실 READY 내보내기는 EXPIRED 처리
      */
     @EventListener(ApplicationReadyEvent.class)
+    public void recoverOnStartupSafe() {
+        try {
+            recoverOnStartup();
+        } catch (RuntimeException e) { // 정리 작업이 실패해도 서버는 켜져야 한다
+            log.warn("분석 영상 작업 복구 실패", e);
+        }
+    }
+
     public void recoverOnStartup() {
         cleanupOrphanPartFiles();
         LocalDateTime now = nowSeoul();

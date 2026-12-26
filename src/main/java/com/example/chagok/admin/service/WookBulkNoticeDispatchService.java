@@ -94,7 +94,11 @@ public class WookBulkNoticeDispatchService {
      */
     @EventListener(ApplicationReadyEvent.class)
     public void recoverIncompleteJobsOnStartup() {
-        recoverIncompleteJobs();
+        try {
+            recoverIncompleteJobs();
+        } catch (RuntimeException e) { // 정리 작업이 실패해도 서버는 켜져야 한다
+            log.warn("중단된 공지 발송 작업 복구 실패", e);
+        }
     }
 
     public void recoverIncompleteJobs() {
