@@ -80,7 +80,6 @@ public class DashboardService {
                   and s.zone.floor.active = true
                   and s.zone.active = true
                   and s.active = true
-                  and s.retiredAt is null
                 group by s.zone.floor.floorId, s.occupancyStatus
                 """, Object[].class)
                 .setParameter("branchId", branchId)
@@ -139,7 +138,6 @@ public class DashboardService {
                 where f.branch.branchId = :branchId
                   and f.active = true
                   and z.active = true
-                  and s.retiredAt is null
                   and (s.seatType <> :normal or f.floorType = :vipOnly)
                 order by f.floorOrder desc, z.zoneName, s.seatNo
                 """, SeatEntity.class)

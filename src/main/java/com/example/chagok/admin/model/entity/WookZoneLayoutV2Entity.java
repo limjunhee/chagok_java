@@ -19,7 +19,7 @@ import lombok.Setter;
 @Builder
 @NoArgsConstructor(access = AccessLevel.PROTECTED)
 @AllArgsConstructor(access = AccessLevel.PRIVATE)
-@Table(name = "wook_zone_layout_v2")
+@Table(name = "parking_zone_layout")
 public class WookZoneLayoutV2Entity extends BaseTime {
 
     @Id
@@ -34,8 +34,4 @@ public class WookZoneLayoutV2Entity extends BaseTime {
 
     @Column(name = "seats_json", nullable = false, columnDefinition = "TEXT")
     private String seatsJson;
-
-    @Builder.Default
-    @Column(name = "revision", nullable = false, columnDefinition = "bigint default 1")
-    private long revision = 1L;
 }

@@ -5,16 +5,13 @@ import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
 import java.util.List;
-import java.util.Optional;
 
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.context.ApplicationEventPublisher;
-import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
-import org.springframework.web.server.ResponseStatusException;
 
 import com.example.chagok.Parking_record.model.entity.ParkingRecordEntity;
 import com.example.chagok.Parking_record.model.entity.PaymentState;
@@ -23,9 +20,7 @@ import com.example.chagok.Parking_record.repository.ParkingRecordRepository;
 import com.example.chagok.Parking_record.service.ParkingStateTransitions;
 import com.example.chagok.member.model.entity.MemberEntity;
 import com.example.chagok.member.model.entity.MemberStatus;
-import com.example.chagok.nagagi.entity.NagagiFeeSnapshotEntity;
 import com.example.chagok.nagagi.repository.NagagiDomainQueryRepository;
-import com.example.chagok.nagagi.repository.NagagiFeeSnapshotRepository;
 import com.example.chagok.nagagi.service.NagagiFeeCalculatorAdapter.FeeCalculationResult;
 import com.example.chagok.notification.service.NotificationService;
 import com.example.chagok.parking_seat.model.entity.SeatEntity;
@@ -41,14 +36,11 @@ import com.example.chagok.vehicle.repository.VehicleRepository;
 import lombok.RequiredArgsConstructor;
 
 /**
- * 기존 앱 결제 흐름(PaymentService)과 나가기 요금 스냅샷·결제 성공 자동 출차를 연결하는 신규 서비스.
- *
- * 연결 지점(docs/nagagi-spring-integration.md 참고):
- * 1) PaymentService.quote -> quoteForApp(record, member, now)
- * 2) PaymentService.ready -> paidUntil에 fee.getCalculatedAt() 사용
- * 3) PaymentService.confirm -> READY 전이 직전 validateReadyOrderAgainstSnapshot(payment),
- *                              DONE 확정 트랜잭션 안에서 onPaymentConfirmed(done)
- * 4) PaymentService.recoverProcessing -> DONE 확정 트랜잭션 안에서 onPaymentConfirmed(payment)
+ * 기존 앱 결제 흐름(PaymentService)과 결제 성공 자동 출차를 연결하는 신규 서비스.
+ * - 요금은 기존 FeeCalculator 규칙으로 실시간 계산한다.
+ * - 연결 지점(docs/nagagi-spring-integration.md 참고):
+ *   1) PaymentService.confirm -> DONE 확정 트랜잭션 안에서 onPaymentConfirmed(done)
+ *   2) PaymentService.recoverProcessing -> DONE 확정 트랜잭션 안에서 onPaymentConfirmed(payment)
  */
 @Service
 @RequiredArgsConstructor
@@ -56,7 +48,6 @@ public class NagagiPaymentIntegrationService {
 
     public static final ZoneId SEOUL = ZoneId.of("Asia/Seoul");
 
-    private final NagagiFeeSnapshotRepository snapshotRepository;
     private final NagagiDomainQueryRepository domainQueryRepository;
     private final NagagiFeeCalculatorAdapter feeAdapter;
     private final PaymentRepository paymentRepository;
@@ -68,57 +59,11 @@ public class NagagiPaymentIntegrationService {
     private final Clock clock;
 
     /**
-     * 앱 요금 조회 및 결제 준비 시 사용할 요금을 산정한다.
-     * - 미종료 기록에 나가기 스냅샷이 존재하면 스캔 기준 totalFee와 calculatedAt을 고정 사용하고,
-     *   기결제 금액 변화만 반영해 paidAmount/amountDue를 계산한다.
-     * - 스냅샷이 없는 차량은 기존과 동일하게 현재 시각(now) 기준으로 계산한다.
+     * 앱 요금 조회 및 결제 준비 시 사용할 실시간 요금을 산정한다.
      */
     @Transactional(readOnly = true)
     public FeeDto quoteForApp(ParkingRecordEntity record, MemberEntity member, LocalDateTime now) {
-        if (record.getExitTime() == null) {
-            Optional<NagagiFeeSnapshotEntity> snapshotOpt = snapshotRepository.findByRecordId(record.getRecordId());
-            if (snapshotOpt.isPresent()) {
-                int paidAmount = paymentRepository.sumDoneAmount(record.getRecordId());
-                return feeAdapter.buildFeeDtoFromSnapshot(snapshotOpt.get(), paidAmount);
-            }
-        }
         return feeAdapter.calculateAt(record, member, now).feeDto();
-    }
-
-    /**
-     * 기존에 발급된 READY 주문이 출차 스캔 스냅샷과 충돌하는지 확인한다.
-     * 기존 READY/PROCESSING 주문의 amount를 뒤에서 임의 변경하지 않으며,
-     * 충돌 시 재조회(/get_paymentFee) 후 재준비(/post_paymentReady)를 유도한다.
-     */
-    @Transactional(readOnly = true)
-    public void validateReadyOrderAgainstSnapshot(PaymentEntity payment) {
-        if (payment == null || payment.getStatus() != PaymentStatus.READY) {
-            return;
-        }
-        ParkingRecordEntity record = payment.getRecord();
-        if (record == null) {
-            return;
-        }
-        if (record.getExitTime() != null) {
-            throw new ResponseStatusException(HttpStatus.CONFLICT, "이미 출차 완료된 주차 기록입니다.");
-        }
-        Optional<NagagiFeeSnapshotEntity> snapshotOpt = snapshotRepository.findByRecordId(record.getRecordId());
-        if (snapshotOpt.isEmpty()) {
-            return;
-        }
-        NagagiFeeSnapshotEntity snapshot = snapshotOpt.get();
-        int paidAmount = paymentRepository.sumDoneAmount(record.getRecordId());
-        int expectedDue = Math.max(0, snapshot.getTotalFee() - paidAmount);
-        if (expectedDue <= 0) {
-            throw new ResponseStatusException(
-                    HttpStatus.CONFLICT,
-                    "출차 스캔 기준 추가 결제할 금액이 없습니다. 요금을 다시 조회해 주세요.");
-        }
-        if (!Integer.valueOf(expectedDue).equals(payment.getAmount())) {
-            throw new ResponseStatusException(
-                    HttpStatus.CONFLICT,
-                    "출차 스캔 요금이 확정되어 기존 결제 준비 금액과 다릅니다. 요금을 다시 조회한 뒤 결제를 다시 준비해 주세요.");
-        }
     }
 
     /**
@@ -156,20 +101,13 @@ public class NagagiPaymentIntegrationService {
         // 1) 주차면 물리 점유 및 차량 현재 위치 정리 (record.seat 과거 이력은 보존)
         releaseSeatIfStillOccupiedByThisRecord(record, exitAt);
 
-        // 2) 최종 요금과 정산 상태 확정
+        // 2) 최종 요금과 정산 상태 확정 (실시간 FeeCalculator 기준)
         paymentRepository.flush();
         int totalPaid = paymentRepository.sumDoneAmount(recordId);
 
-        Optional<NagagiFeeSnapshotEntity> snapshotOpt = snapshotRepository.findByRecordId(recordId);
-        int finalFee;
-        if (snapshotOpt.isPresent()) {
-            finalFee = Math.max(snapshotOpt.get().getTotalFee(), totalPaid);
-        } else {
-            MemberEntity owner = findApprovedOwnerMember(record.getVehicle().getVehicleId());
-            FeeCalculationResult calc = feeAdapter.calculateAt(record, owner, exitAt);
-            finalFee = totalPaid + calc.amountDue();
-        }
-
+        MemberEntity owner = findApprovedOwnerMember(record.getVehicle().getVehicleId());
+        FeeCalculationResult calc = feeAdapter.calculateAt(record, owner, exitAt);
+        int finalFee = totalPaid + calc.amountDue();
         PaymentState finalPaymentState = NagagiFeeCalculatorAdapter.resolveFinalPaymentState(finalFee, totalPaid);
 
         record.setStatus(RecordStatus.EXITED);
@@ -198,9 +136,7 @@ public class NagagiPaymentIntegrationService {
         Long recordSeatId = recordSeatRef == null ? null : recordSeatRef.getSeatId();
         Long vehicleSeatId = vehicle.getSeat() == null ? null : vehicle.getSeat().getSeatId();
 
-        // record.seat와 vehicle.seat가 다를 수 있으므로 잠금 대상 결정
         if (record.getStatus() == RecordStatus.EXITING) {
-            // EXITING은 이미 주차면 이탈 처리된 상태이므로, 차량이 여전히 같은 면에 연결돼 있을 때만 안전하게 정리한다.
             if (recordSeatId != null && recordSeatId.equals(vehicleSeatId)) {
                 SeatEntity seat = seatRepository.findByIdForUpdate(recordSeatId).orElse(null);
                 if (seat != null) {
@@ -213,7 +149,6 @@ public class NagagiPaymentIntegrationService {
             return;
         }
 
-        // ENTERED / PARKED / NEEDS_CHECK에서 바로 출차하는 경우
         Long seatIdToRelease = recordSeatId != null ? recordSeatId : vehicleSeatId;
         if (seatIdToRelease == null) {
             return;

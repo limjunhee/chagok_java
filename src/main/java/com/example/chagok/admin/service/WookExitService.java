@@ -6,13 +6,11 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
-import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -45,17 +43,13 @@ import org.springframework.web.multipart.MultipartFile;
 import com.example.chagok.Parking_record.model.entity.RecordStatus;
 import com.example.chagok.admin.model.dto.WookAnalysisVideoExportDtos.ExportAcceptedResponse;
 import com.example.chagok.admin.model.dto.WookAnalysisVideoExportDtos.ExportStatusResponse;
-import com.example.chagok.admin.model.entity.WookAnalysisVideoExportEntity;
-import com.example.chagok.admin.service.WookAnalysisVideoExportService.ExportSourceRequest;
 import com.example.chagok.admin.model.dto.WookExitDtos.ApplyLogItem;
 import com.example.chagok.admin.model.dto.WookExitDtos.CompleteEventData;
 import com.example.chagok.admin.model.dto.WookExitDtos.ErrorEventData;
 import com.example.chagok.admin.model.dto.WookExitDtos.ExitContext;
 import com.example.chagok.admin.model.dto.WookExitDtos.ExitContextSeat;
 import com.example.chagok.admin.model.dto.WookExitDtos.ReactEventEnvelope;
-import com.example.chagok.admin.model.dto.WookExitDtos.SeatStateSaveFailedEventData;
 import com.example.chagok.admin.model.dto.WookExitDtos.SeatStateSavedEventData;
-import com.example.chagok.admin.model.dto.WookExitDtos.SeatUndoSavedEventData;
 import com.example.chagok.admin.model.dto.WookExitDtos.SessionAcceptedResponse;
 import com.example.chagok.admin.model.dto.WookExitDtos.SessionCancelResponse;
 import com.example.chagok.admin.model.dto.WookExitDtos.SessionErrorInfo;
@@ -64,14 +58,11 @@ import com.example.chagok.admin.model.dto.WookExitDtos.SessionStatusResponse;
 import com.example.chagok.admin.model.dto.WookExitDtos.UndoRequest;
 import com.example.chagok.admin.model.dto.WookExitDtos.UndoResponse;
 import com.example.chagok.admin.model.dto.WookExitDtos.VehicleAnalysisResult;
-import com.example.chagok.admin.model.entity.WookExitApplyLogEntity;
-import com.example.chagok.admin.model.entity.WookExitSessionEntity;
-import com.example.chagok.admin.service.WookExitPersistenceService.ApplyDepartureCommand;
-import com.example.chagok.admin.service.WookExitPersistenceService.ApplyDepartureOutcome;
+import com.example.chagok.admin.service.WookAnalysisVideoExportService.ExportSourceRequest;
 import com.example.chagok.admin.service.WookExitPersistenceService.AuthorizedAdminBranch;
 import com.example.chagok.admin.service.WookExitPersistenceService.AuthorizedExitZoneSnapshot;
-import com.example.chagok.admin.service.WookExitPersistenceService.SessionMilestoneUpdate;
-import com.example.chagok.admin.service.WookExitPersistenceService.UndoExecutionResult;
+import com.example.chagok.admin.service.WookExitPersistenceService.ManualDepartureCommand;
+import com.example.chagok.admin.service.WookExitPersistenceService.ManualSaveResult;
 import com.example.chagok.admin.service.WookExitPythonClient.OutcomeStatus;
 import com.example.chagok.admin.service.WookExitPythonClient.PythonExitEvent;
 import com.example.chagok.admin.service.WookExitPythonClient.StreamDecision;
@@ -85,12 +76,17 @@ import com.example.chagok.config.jwt.LoginUser;
 import com.example.chagok.parking_seat.model.entity.OccupancyStatus;
 
 import tools.jackson.core.JacksonException;
-import tools.jackson.core.type.TypeReference;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectWriter;
 import tools.jackson.databind.SerializationFeature;
 import tools.jackson.databind.json.JsonMapper;
 
+/**
+ * 출차 분석(주차면 이탈 관리) 서비스 (인메모리 세션 + 수동 저장).
+ * - DB 세션/로그 테이블 없이 서버 메모리로 페이지 이동·새로고침 복귀를 지원한다.
+ * - Python seat_departed 이벤트 시 자동 DB 반영하지 않고, 관리자의 명시적 수동 저장 API로만 반영한다.
+ * - 되돌리기(Undo) 기능은 수동 저장 전환에 따라 비활성화된다.
+ */
 @Service
 @Slf4j
 public class WookExitService {
@@ -99,9 +95,13 @@ public class WookExitService {
     public static final String CODE_INITIAL_STATE_MISMATCH = "INITIAL_STATE_MISMATCH";
     public static final String MSG_INITIAL_STATE_MISMATCH = "출차영상을 확인해주세요";
 
+    public static final String STATUS_VALIDATING = "VALIDATING";
+    public static final String STATUS_ANALYZING = "ANALYZING";
+    public static final String STATUS_COMPLETED = "COMPLETED";
+    public static final String STATUS_FAILED = "FAILED";
+    public static final String STATUS_CANCELED = "CANCELED";
+
     private static final long SUBSCRIBER_WAIT_MS = 5_000L;
-    private static final TypeReference<List<VehicleAnalysisResult>> VEHICLE_LIST_TYPE = new TypeReference<>() {
-    };
 
     private final WookExitPersistenceService persistenceService;
     private final WookExitPythonClient pythonClient;
@@ -111,18 +111,18 @@ public class WookExitService {
     private final ObjectWriter eventWriter;
 
     private final int maxActiveSessions;
-    private final int maxInMemorySessions;
+    private final int maxStoredSessions;
     private final int maxEventsPerSession;
     private final int maxSeenSeqsPerSession;
     private final int maxSubscribersPerSession;
-    private final Duration mediaRetention;
-    private final Duration inMemorySessionTtl;
+    private final Duration completedSessionTtl;
+    private final Duration finishedSessionTtl;
 
     private final ExecutorService sessionExecutor;
     private final ScheduledExecutorService cleanupExecutor;
 
-    private final ConcurrentHashMap<String, ActiveExitSession> activeSessions = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<String, AtomicInteger> activeExportReaders = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, ActiveExitSession> sessions = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<AdminBranchKey, ActiveExitSession> latestByOwner = new ConcurrentHashMap<>();
     private final Object capacityLock = new Object();
     private final AtomicInteger activeSessionCount = new AtomicInteger(0);
     private final AtomicLong trackedDiskBytes = new AtomicLong(0L);
@@ -135,12 +135,12 @@ public class WookExitService {
             ObjectProvider<WookAnalysisVideoExportService> exportServiceProvider,
             JsonMapper jsonMapper,
             @Value("${app.wook-exit.max-active-sessions:4}") int maxActiveSessions,
-            @Value("${app.wook-exit.max-in-memory-sessions:50}") int maxInMemorySessions,
+            @Value("${app.wook-exit.max-in-memory-sessions:50}") int maxStoredSessions,
             @Value("${app.wook-exit.max-events-per-session:20000}") int maxEventsPerSession,
             @Value("${app.wook-exit.max-seen-seqs-per-session:40000}") int maxSeenSeqsPerSession,
             @Value("${app.wook-exit.max-subscribers-per-session:8}") int maxSubscribersPerSession,
-            @Value("${app.wook-exit.media-retention:PT2H}") String mediaRetention,
-            @Value("${app.wook-exit.in-memory-session-ttl:PT30M}") String inMemorySessionTtl,
+            @Value("${app.wook-exit.media-retention:PT2H}") String completedSessionTtl,
+            @Value("${app.wook-exit.in-memory-session-ttl:PT30M}") String finishedSessionTtl,
             @Value("${app.wook-exit.cleanup-interval:PT1M}") String cleanupInterval) {
         this.persistenceService = persistenceService;
         this.pythonClient = pythonClient;
@@ -150,12 +150,12 @@ public class WookExitService {
         this.eventWriter = jsonMapper.writer().without(SerializationFeature.INDENT_OUTPUT);
 
         this.maxActiveSessions = Math.max(1, maxActiveSessions);
-        this.maxInMemorySessions = Math.max(this.maxActiveSessions, maxInMemorySessions);
+        this.maxStoredSessions = Math.max(this.maxActiveSessions, maxStoredSessions);
         this.maxEventsPerSession = Math.max(8, maxEventsPerSession);
         this.maxSeenSeqsPerSession = Math.max(this.maxEventsPerSession, maxSeenSeqsPerSession);
         this.maxSubscribersPerSession = Math.max(1, maxSubscribersPerSession);
-        this.mediaRetention = Duration.parse(mediaRetention);
-        this.inMemorySessionTtl = Duration.parse(inMemorySessionTtl);
+        this.completedSessionTtl = Duration.parse(completedSessionTtl);
+        this.finishedSessionTtl = Duration.parse(finishedSessionTtl);
 
         this.sessionExecutor = Executors.newFixedThreadPool(
                 this.maxActiveSessions, daemonThreadFactory("wook-exit-session-"));
@@ -164,38 +164,36 @@ public class WookExitService {
 
         long cleanupPeriodMs = Math.max(1_000L, Duration.parse(cleanupInterval).toMillis());
         this.cleanupExecutor.scheduleWithFixedDelay(
-                this::cleanupExpiredResourcesSafe,
+                this::cleanupExpiredSessionsSafe,
                 cleanupPeriodMs,
                 cleanupPeriodMs,
                 TimeUnit.MILLISECONDS);
     }
 
-    public SessionAcceptedResponse createSession(
-            LoginUser loginUser,
-            Long zoneId,
-            MultipartFile file) {
+    public SessionAcceptedResponse createSession(LoginUser loginUser, Long zoneId, MultipartFile file) {
         if (shuttingDown.get()) {
             throw WookExitException.serviceUnavailable("SERVER_SHUTTING_DOWN", "서버가 종료 중입니다.");
         }
-
         persistenceService.verifyAdmin(loginUser);
-
         if (file == null || file.isEmpty()) {
             throw WookExitException.badRequest("INVALID_VIDEO_FILE", "출차 분석용 영상 파일이 필요합니다.");
         }
 
-        // 초기 조회(지점/구역/전체 주차면/PARKED+exit_time NULL/번호판/충돌 검사/정규화 polygon) 확정
         AuthorizedExitZoneSnapshot snapshot = persistenceService.loadInitialZoneSnapshot(loginUser, zoneId);
         String exitContextJson = writeJson(snapshot.exitContext());
 
         synchronized (capacityLock) {
-            cleanupExpiredMediaAndMemoryLocked();
-            if (activeSessions.size() >= maxInMemorySessions) {
-                evictOldestFinishedMemorySessionsLocked(activeSessions.size() - maxInMemorySessions + 1, null);
+            cleanupExpiredSessionsLocked();
+            if (sessions.size() >= maxStoredSessions) {
+                evictOldestFinishedSessionsLocked(sessions.size() - maxStoredSessions + 1, null);
+            }
+            if (sessions.size() >= maxStoredSessions) {
+                throw WookExitException.tooManyRequests(
+                        "SESSION_STORE_FULL", "출차 분석 세션 보관 한도에 도달했습니다. 잠시 후 다시 시도해 주세요.");
             }
             long maxDisk = storageService.getMaxStorageDiskBytes();
             if (trackedDiskBytes.get() >= maxDisk) {
-                reclaimMediaDiskSpaceLocked(maxDisk - 1L, null);
+                reclaimDiskSpaceLocked(maxDisk - 1L, null);
             }
             if (trackedDiskBytes.get() >= maxDisk) {
                 throw WookExitException.insufficientStorage(
@@ -220,7 +218,7 @@ public class WookExitService {
                 long maxDisk = storageService.getMaxStorageDiskBytes();
                 long targetBeforeAdd = maxDisk - storedMedia.sizeBytes();
                 if (trackedDiskBytes.get() > targetBeforeAdd) {
-                    reclaimMediaDiskSpaceLocked(targetBeforeAdd, sessionId);
+                    reclaimDiskSpaceLocked(targetBeforeAdd, sessionId);
                 }
                 if (trackedDiskBytes.get() + storedMedia.sizeBytes() > maxDisk) {
                     throw WookExitException.insufficientStorage(
@@ -231,20 +229,9 @@ public class WookExitService {
             }
 
             timelineWriter = storageService.openTimelineWriter(sessionId);
-
             String mediaFilename = safeFilename(file.getOriginalFilename(), "exit.mp4");
             MediaType mediaType = MediaTypeFactory.getMediaType(mediaFilename)
                     .orElse(MediaType.parseMediaType("video/mp4"));
-
-            LocalDateTime initialExpiresAt = persistenceService.nowSeoul().plus(mediaRetention);
-            persistenceService.createSessionRecord(
-                    sessionId,
-                    snapshot,
-                    exitContextJson,
-                    storedMedia.path().toAbsolutePath().toString(),
-                    mediaType.toString(),
-                    storedMedia.sizeBytes(),
-                    initialExpiresAt);
 
             session = new ActiveExitSession(
                     sessionId,
@@ -257,12 +244,14 @@ public class WookExitService {
                     timelineWriter,
                     maxEventsPerSession);
 
-            activeSessions.put(sessionId, session);
+            sessions.put(sessionId, session);
+            latestByOwner.put(new AdminBranchKey(snapshot.adminId(), snapshot.branchId()), session);
+
             ActiveExitSession taskSession = session;
             session.workerFuture = sessionExecutor.submit(() -> runSession(taskSession));
             submitted = true;
 
-            return new SessionAcceptedResponse(sessionId, WookExitSessionEntity.STATUS_VALIDATING);
+            return new SessionAcceptedResponse(sessionId, STATUS_VALIDATING);
         } catch (WookExitException e) {
             throw e;
         } catch (IOException e) {
@@ -273,7 +262,8 @@ public class WookExitService {
         } finally {
             if (!submitted) {
                 if (session != null) {
-                    activeSessions.remove(session.sessionId, session);
+                    sessions.remove(session.sessionId, session);
+                    latestByOwner.remove(new AdminBranchKey(session.ownerAdminId, session.branchId), session);
                     releaseActiveSlotOnce(session);
                     session.timelineWriter.closeAndCleanupStaging();
                     session.workerRunning.set(false);
@@ -295,18 +285,21 @@ public class WookExitService {
 
     public Optional<SessionStatusResponse> getLatestSession(LoginUser loginUser, Long branchId) {
         AuthorizedAdminBranch auth = persistenceService.resolveAuthorizedAdmin(loginUser, branchId);
-        Optional<WookExitSessionEntity> latestEntity = persistenceService.findLatestSessionEntity(
-                auth.adminId(), auth.branchId());
-        if (latestEntity.isEmpty()) {
+        ActiveExitSession session = latestByOwner.get(new AdminBranchKey(auth.adminId(), auth.branchId()));
+        if (session == null) {
             return Optional.empty();
         }
-        WookExitSessionEntity entity = latestEntity.get();
-        return Optional.of(buildSessionStatusResponse(entity, activeSessions.get(entity.getSessionId())));
+        synchronized (session.stateLock) {
+            if (session.retired) {
+                return Optional.empty();
+            }
+        }
+        return Optional.of(buildSessionStatusResponse(session));
     }
 
     public SessionStatusResponse getSessionStatus(LoginUser loginUser, String sessionId) {
-        WookExitSessionEntity entity = requireOwnedSessionEntity(loginUser, sessionId);
-        return buildSessionStatusResponse(entity, activeSessions.get(sessionId));
+        ActiveExitSession session = requireOwnedSession(loginUser, sessionId);
+        return buildSessionStatusResponse(session);
     }
 
     public void streamEvents(
@@ -317,58 +310,7 @@ public class WookExitService {
         if (afterSeq < 0) {
             throw WookExitException.badRequest("INVALID_AFTER_SEQ", "after_seq는 0 이상이어야 합니다.");
         }
-        WookExitSessionEntity entity = requireOwnedSessionEntity(loginUser, sessionId);
-        ActiveExitSession session = activeSessions.get(sessionId);
-
-        if (session == null) {
-            // 메모리에서 만료된 종료 세션도 재연결 시 최종 완료 상태 이벤트를 안전하게 전달
-            response.setStatus(HttpServletResponse.SC_OK);
-            response.setContentType("application/x-ndjson;charset=UTF-8");
-            response.setHeader(HttpHeaders.CACHE_CONTROL, "no-cache, no-transform");
-            response.setHeader("X-Accel-Buffering", "no");
-            try {
-                response.flushBuffer();
-                long finalSeq = Math.max(1L, entity.getLastEventSeq());
-                if (afterSeq < finalSeq) {
-                    List<ApplyLogItem> logs = persistenceService.loadApplyLogsWithUndoStatus(entity, false);
-                    int applied = (int) logs.stream()
-                            .filter(l -> !WookExitApplyLogEntity.STATUS_FAILED.equals(l.applyStatus()))
-                            .count();
-                    int failed = (int) logs.stream()
-                            .filter(l -> WookExitApplyLogEntity.STATUS_FAILED.equals(l.applyStatus()))
-                            .count();
-                    String mediaUrl = hasReadableFile(entity.getMediaPath())
-                            ? BASE_PATH + "/sessions/" + sessionId + "/media"
-                            : null;
-                    String timelineUrl = hasReadableFile(entity.getTimelinePath())
-                            ? BASE_PATH + "/sessions/" + sessionId + "/timeline"
-                            : null;
-                    ReactEventEnvelope env = new ReactEventEnvelope(
-                            sessionId,
-                            finalSeq,
-                            "complete",
-                            entity.getDurationMs(),
-                            new CompleteEventData(
-                                    entity.getStatus(),
-                                    entity.getProcessedFrames(),
-                                    entity.getProcessedUntilMs(),
-                                    entity.getDurationMs(),
-                                    applied,
-                                    failed,
-                                    mediaUrl,
-                                    timelineUrl,
-                                    entity.getErrorCode(),
-                                    entity.getErrorMessage()));
-                    OutputStream out = response.getOutputStream();
-                    out.write(eventWriter.writeValueAsBytes(env));
-                    out.write('\n');
-                    out.flush();
-                    response.flushBuffer();
-                }
-            } catch (IOException ignored) {
-            }
-            return;
-        }
+        ActiveExitSession session = requireOwnedSession(loginUser, sessionId);
 
         if (!session.tryAcquireSubscriber(maxSubscribersPerSession)) {
             throw WookExitException.tooManyRequests(
@@ -383,7 +325,6 @@ public class WookExitService {
             try {
                 response.flushBuffer();
             } catch (IOException clientDisconnected) {
-                // GET 연결 종료로 분석을 취소하지 않는다.
                 return;
             }
             streamInMemorySessionEvents(session, afterSeq, response);
@@ -399,140 +340,216 @@ public class WookExitService {
             boolean headOnly,
             HttpServletRequest request,
             HttpServletResponse response) {
-        WookExitSessionEntity entity = requireOwnedSessionEntity(loginUser, sessionId);
-        ActiveExitSession active = activeSessions.get(sessionId);
+        ActiveExitSession session = requireOwnedSession(loginUser, sessionId);
 
         Path mediaFile;
         MediaType mediaType;
-        if (active != null) {
-            synchronized (active.stateLock) {
-                mediaFile = active.mediaFile;
-                mediaType = active.mediaType;
+        synchronized (session.stateLock) {
+            if (session.retired) {
+                throw WookExitException.sessionNotFound();
             }
-            active.activeMediaReaders.incrementAndGet();
-        } else {
-            mediaFile = entity.getMediaPath() == null ? null : Path.of(entity.getMediaPath());
-            mediaType = parseMediaType(entity.getMediaContentType());
+            mediaFile = session.mediaFile;
+            mediaType = session.mediaType;
+            session.activeMediaReaders.incrementAndGet();
         }
 
         try {
             storageService.streamMedia(
                     mediaFile, mediaType, rangeHeader, headOnly, sessionId, request, response);
         } finally {
-            if (active != null) {
-                active.activeMediaReaders.decrementAndGet();
-            }
+            session.activeMediaReaders.decrementAndGet();
         }
     }
 
-    public void streamTimeline(
-            LoginUser loginUser,
-            String sessionId,
-            HttpServletResponse response) {
-        WookExitSessionEntity entity = requireOwnedSessionEntity(loginUser, sessionId);
-        ActiveExitSession active = activeSessions.get(sessionId);
+    public void streamTimeline(LoginUser loginUser, String sessionId, HttpServletResponse response) {
+        ActiveExitSession session = requireOwnedSession(loginUser, sessionId);
 
         Path timelineFile;
-        if (active != null) {
-            synchronized (active.stateLock) {
-                if (!active.timelineReady || active.timelineFile == null) {
-                    throw WookExitException.conflict(
-                            "EXIT_TIMELINE_NOT_READY", "타임라인이 아직 준비되지 않았습니다.");
-                }
-                timelineFile = active.timelineFile;
+        synchronized (session.stateLock) {
+            if (session.retired) {
+                throw WookExitException.sessionNotFound();
             }
-            active.activeTimelineReaders.incrementAndGet();
-        } else {
-            if (!entity.isTerminal() || entity.getTimelinePath() == null) {
-                throw WookExitException.conflict(
-                        "EXIT_TIMELINE_NOT_READY", "타임라인이 아직 준비되지 않았거나 보관 기간이 만료되었습니다.");
+            if (!session.timelineReady || session.timelineFile == null) {
+                throw WookExitException.conflict("EXIT_TIMELINE_NOT_READY", "타임라인이 아직 준비되지 않았습니다.");
             }
-            timelineFile = Path.of(entity.getTimelinePath());
+            timelineFile = session.timelineFile;
+            session.activeTimelineReaders.incrementAndGet();
         }
 
         try {
             storageService.streamTimelineJson(timelineFile, response);
         } finally {
-            if (active != null) {
-                active.activeTimelineReaders.decrementAndGet();
-            }
+            session.activeTimelineReaders.decrementAndGet();
         }
+    }
+
+    /**
+     * 수동 저장 API:
+     * 출차 분석에서 이탈(departed)이 확인된 차량 한 대를 관리자가 수동으로 DB(EXITING / EMPTY)에 반영한다.
+     */
+    public ApplyLogItem saveVehicleDeparture(LoginUser loginUser, String sessionId, Long parkingRecordId) {
+        if (parkingRecordId == null || parkingRecordId <= 0L) {
+            throw WookExitException.badRequest("INVALID_RECORD_ID", "유효한 parkingRecordId가 필요합니다.");
+        }
+        ActiveExitSession session = requireOwnedSession(loginUser, sessionId);
+
+        synchronized (session.saveLock) {
+            VehicleTrackState vs;
+            Long vehicleId;
+            Long seatId;
+            String analysisVehicleId;
+            String trackId;
+            Long detectedVideoTimeMs;
+            JsonNode confidence;
+            long sourceSeq;
+
+            synchronized (session.stateLock) {
+                if (session.retired) {
+                    throw WookExitException.sessionNotFound();
+                }
+                if (session.workerRunning.get() || !STATUS_COMPLETED.equals(session.status)) {
+                    throw WookExitException.conflict(
+                            "SESSION_NOT_COMPLETED", "분석이 완료(COMPLETED)된 뒤에만 수동 저장할 수 있습니다.");
+                }
+                vs = session.findVehicleByRecordId(parkingRecordId);
+                if (vs == null) {
+                    throw WookExitException.notFound("VEHICLE_NOT_FOUND", "해당 세션에서 차량 분석 결과를 찾을 수 없습니다.");
+                }
+                if (!vs.departed) {
+                    throw WookExitException.conflict(
+                            "VEHICLE_NOT_DEPARTED", "주차면 이탈이 확인된 차량만 저장할 수 있습니다.");
+                }
+                // 이미 수동 저장된 경우 기존 결과 멱등 반환
+                if ("APPLIED".equals(vs.applyStatus) && vs.savedLogItem != null) {
+                    return vs.savedLogItem;
+                }
+                vehicleId = vs.vehicleId;
+                seatId = vs.originalSeatId;
+                analysisVehicleId = vs.analysisVehicleId;
+                trackId = vs.trackId;
+                detectedVideoTimeMs = vs.detectedVideoTimeMs;
+                confidence = vs.confidence;
+                sourceSeq = vs.departedSourceSeq;
+            }
+
+            ManualSaveResult saved = persistenceService.saveManualDeparture(new ManualDepartureCommand(
+                    session.sessionId,
+                    session.branchId,
+                    session.floorId,
+                    session.zoneId,
+                    parkingRecordId,
+                    vehicleId,
+                    seatId));
+
+            ApplyLogItem item = new ApplyLogItem(
+                    saved.eventId(),
+                    1,
+                    "APPLIED",
+                    false,
+                    "수동 저장 방식에서는 되돌리기를 지원하지 않습니다.",
+                    parkingRecordId,
+                    vehicleId,
+                    saved.plateNumber(),
+                    seatId,
+                    saved.seatNo(),
+                    analysisVehicleId,
+                    trackId,
+                    sourceSeq,
+                    detectedVideoTimeMs,
+                    confidence,
+                    RecordStatus.PARKED.name(),
+                    RecordStatus.EXITING.name(),
+                    OccupancyStatus.OCCUPIED.name(),
+                    OccupancyStatus.EMPTY.name(),
+                    saved.beforeVehicleSeatId(),
+                    null,
+                    WookExitPersistenceService.toSeoulOffset(saved.appliedAt()),
+                    null,
+                    null,
+                    null);
+
+            synchronized (session.stateLock) {
+                vs.applyEventId = saved.eventId();
+                vs.applyStatus = "APPLIED";
+                vs.applyVersion = 1;
+                vs.savedLogItem = item;
+                session.appliedCount++;
+                session.applyLogs.add(item);
+
+                session.appendEvent(
+                        "seat_state_saved",
+                        detectedVideoTimeMs,
+                        new SeatStateSavedEventData(
+                                saved.eventId(),
+                                1,
+                                "APPLIED",
+                                analysisVehicleId,
+                                trackId,
+                                parkingRecordId,
+                                vehicleId,
+                                saved.plateNumber(),
+                                seatId,
+                                saved.seatNo(),
+                                RecordStatus.EXITING.name(),
+                                OccupancyStatus.EMPTY.name(),
+                                null,
+                                null,
+                                detectedVideoTimeMs,
+                                WookExitPersistenceService.toSeoulOffset(saved.appliedAt())));
+            }
+
+            return item;
+        }
+    }
+
+    public UndoResponse undoEvent(LoginUser loginUser, String sessionId, String eventId, UndoRequest request) {
+        requireOwnedSession(loginUser, sessionId);
+        throw WookExitException.conflict("UNDO_DISABLED", "출차 분석은 수동 저장 방식이므로 되돌리기를 지원하지 않습니다.");
     }
 
     public ExportAcceptedResponse createExport(LoginUser loginUser, String sessionId) {
         WookAnalysisVideoExportService exportService = requireExportService();
-        WookExitSessionEntity entity = requireOwnedSessionEntity(loginUser, sessionId);
+        ActiveExitSession session = requireOwnedSession(loginUser, sessionId);
 
         Path mediaFile;
         String mediaFilename;
         MediaType mediaType;
         Path timelineFile;
-        ActiveExitSession leasedActive;
-
-        synchronized (capacityLock) {
-            ActiveExitSession active = activeSessions.get(sessionId);
-            if (active != null && active.workerRunning.get()) {
+        synchronized (session.stateLock) {
+            if (session.retired) {
+                throw WookExitException.sessionNotFound();
+            }
+            if (session.workerRunning.get() || !STATUS_COMPLETED.equals(session.status)) {
                 throw WookExitException.conflict(
                         "SESSION_NOT_COMPLETED",
                         "전체 분석이 완료(COMPLETED)된 세션에서만 분석 영상을 생성할 수 있습니다.");
             }
-            if (!WookExitSessionEntity.STATUS_COMPLETED.equals(entity.getStatus())) {
-                throw WookExitException.conflict(
-                        "SESSION_NOT_COMPLETED",
-                        "전체 분석이 완료(COMPLETED)된 세션에서만 분석 영상을 생성할 수 있습니다.");
-            }
-
-            if (active != null) {
-                synchronized (active.stateLock) {
-                    if (!active.timelineReady || active.mediaFile == null || active.timelineFile == null) {
-                        throw WookExitException.conflict(
-                                "EXPORT_SOURCE_NOT_READY",
-                                "분석 영상 생성에 필요한 원본 영상 또는 확정된 타임라인을 사용할 수 없습니다.");
-                    }
-                    mediaFile = active.mediaFile;
-                    mediaFilename = active.mediaFilename;
-                    mediaType = active.mediaType;
-                    timelineFile = active.timelineFile;
-                }
-            } else {
-                mediaFile = entity.getMediaPath() == null ? null : Path.of(entity.getMediaPath());
-                timelineFile = entity.getTimelinePath() == null ? null : Path.of(entity.getTimelinePath());
-                mediaFilename = (mediaFile == null || mediaFile.getFileName() == null)
-                        ? "exit.mp4"
-                        : safeFilename(mediaFile.getFileName().toString(), "exit.mp4");
-                mediaType = parseMediaType(entity.getMediaContentType());
-            }
-
-            if (!hasReadableFile(mediaFile) || !hasReadableFile(timelineFile)) {
+            if (!session.timelineReady || !hasReadableFile(session.mediaFile) || !hasReadableFile(session.timelineFile)) {
                 throw WookExitException.conflict(
                         "EXPORT_SOURCE_NOT_READY",
-                        "분석 영상 생성에 필요한 원본 영상 또는 확정된 타임라인이 만료되었습니다.");
+                        "분석 영상 생성에 필요한 원본 영상 또는 확정된 타임라인을 사용할 수 없습니다.");
             }
-
-            leasedActive = active;
-            acquireExportReader(sessionId);
-            if (leasedActive != null) {
-                leasedActive.activeMediaReaders.incrementAndGet();
-                leasedActive.activeTimelineReaders.incrementAndGet();
-            }
+            mediaFile = session.mediaFile;
+            mediaFilename = session.mediaFilename;
+            mediaType = session.mediaType;
+            timelineFile = session.timelineFile;
+            session.activeMediaReaders.incrementAndGet();
+            session.activeTimelineReaders.incrementAndGet();
         }
 
         AtomicBoolean released = new AtomicBoolean(false);
         Runnable releaseLease = () -> {
             if (released.compareAndSet(false, true)) {
-                releaseExportReader(sessionId);
-                if (leasedActive != null) {
-                    leasedActive.activeMediaReaders.decrementAndGet();
-                    leasedActive.activeTimelineReaders.decrementAndGet();
-                }
+                session.activeMediaReaders.decrementAndGet();
+                session.activeTimelineReaders.decrementAndGet();
             }
         };
 
         return exportService.createOrReuseExport(new ExportSourceRequest(
-                WookAnalysisVideoExportEntity.TYPE_EXIT,
-                entity.getSessionId(),
-                entity.getAdminId(),
-                entity.getBranchId(),
+                WookAnalysisVideoExportService.TYPE_EXIT,
+                session.sessionId,
+                session.ownerAdminId,
+                session.branchId,
                 mediaFile,
                 mediaFilename,
                 mediaType,
@@ -542,131 +559,44 @@ public class WookExitService {
 
     public ExportStatusResponse getExportStatus(LoginUser loginUser, String sessionId, String exportId) {
         WookAnalysisVideoExportService exportService = requireExportService();
-        WookExitSessionEntity entity = requireOwnedSessionEntity(loginUser, sessionId);
+        AuthorizedAdminBranch owner = resolveExportOwner(loginUser, sessionId);
         return exportService.getExportStatus(
-                WookAnalysisVideoExportEntity.TYPE_EXIT,
+                WookAnalysisVideoExportService.TYPE_EXIT,
                 sessionId,
                 exportId,
                 BASE_PATH,
-                entity.getAdminId(),
-                entity.getBranchId());
+                owner.adminId(),
+                owner.branchId());
     }
 
     public void downloadExport(
-            LoginUser loginUser,
-            String sessionId,
-            String exportId,
-            HttpServletResponse response) {
+            LoginUser loginUser, String sessionId, String exportId, HttpServletResponse response) {
         WookAnalysisVideoExportService exportService = requireExportService();
-        WookExitSessionEntity entity = requireOwnedSessionEntity(loginUser, sessionId);
+        AuthorizedAdminBranch owner = resolveExportOwner(loginUser, sessionId);
         exportService.downloadExport(
-                WookAnalysisVideoExportEntity.TYPE_EXIT,
+                WookAnalysisVideoExportService.TYPE_EXIT,
                 sessionId,
                 exportId,
-                entity.getAdminId(),
-                entity.getBranchId(),
+                owner.adminId(),
+                owner.branchId(),
                 response);
     }
 
-    private WookAnalysisVideoExportService requireExportService() {
-        WookAnalysisVideoExportService exportService = exportServiceProvider.getIfAvailable();
-        if (exportService == null) {
-            throw WookExitException.serviceUnavailable(
-                    "EXPORT_SERVICE_UNAVAILABLE", "분석 영상 생성 서비스가 활성화되어 있지 않습니다.");
-        }
-        return exportService;
-    }
-
-    private void acquireExportReader(String sessionId) {
-        activeExportReaders.computeIfAbsent(sessionId, ignored -> new AtomicInteger(0)).incrementAndGet();
-    }
-
-    private void releaseExportReader(String sessionId) {
-        AtomicInteger counter = activeExportReaders.get(sessionId);
-        if (counter != null && counter.decrementAndGet() <= 0) {
-            activeExportReaders.remove(sessionId, counter);
-        }
-    }
-
-    private boolean hasActiveExportReaders(String sessionId) {
-        AtomicInteger counter = activeExportReaders.get(sessionId);
-        return counter != null && counter.get() > 0;
-    }
-
-    public UndoResponse undoEvent(
-            LoginUser loginUser,
-            String sessionId,
-            String eventId,
-            UndoRequest request) {
-        ActiveExitSession active = activeSessions.get(sessionId);
-        boolean workerStillRunning = active != null && active.workerRunning.get();
-
-        UndoExecutionResult result = persistenceService.undoAppliedEvent(
-                loginUser, sessionId, eventId, request, workerStillRunning);
-
-        if (result.newlyUndone() && active != null) {
-            UndoResponse undoResp = result.response();
-            synchronized (active.stateLock) {
-                VehicleTrackState vs = active.findVehicleByRecordId(undoResp.restoredState().parkingRecordId());
-                if (vs != null) {
-                    vs.applyStatus = undoResp.applyStatus();
-                    vs.applyVersion = undoResp.version();
-                }
-                active.appendEvent(
-                        "seat_undo_saved",
-                        null,
-                        new SeatUndoSavedEventData(
-                                undoResp.eventId(),
-                                undoResp.version(),
-                                undoResp.applyStatus(),
-                                undoResp.undoneAt(),
-                                undoResp.restoredState()));
-            }
-            // DB 세션 차량 요약 스냅샷도 최신 apply_status로 갱신 (원본 타임라인 파일은 절대 불변)
-            persistenceService.updateSessionMilestone(new SessionMilestoneUpdate(
-                    sessionId,
-                    null,
-                    writeJson(snapshotVehicles(active)),
-                    null,
-                    null,
-                    null,
-                    null,
-                    active.getLastEventSeq(),
-                    false,
-                    null,
-                    null,
-                    null,
-                    null,
-                    null,
-                    false));
-        }
-        return result.response();
-    }
-
-    /**
-     * 명시적 취소 API.
-     * 실행 중인 upstream Python 스트림만 중단하며, 이미 커밋된 DB 변경을 자동 복구하지 않는다.
-     */
     public SessionCancelResponse cancelSession(LoginUser loginUser, String sessionId) {
-        WookExitSessionEntity entity = requireOwnedSessionEntity(loginUser, sessionId);
-        ActiveExitSession active = activeSessions.get(sessionId);
-
-        if (active == null) {
-            return new SessionCancelResponse(sessionId, entity.getStatus());
-        }
+        ActiveExitSession active = requireOwnedSession(loginUser, sessionId);
 
         boolean performedCancel = false;
         String resultingStatus;
         StreamHandle handleToAbort = null;
         synchronized (active.stateLock) {
             if (active.canceled.get()) {
-                return new SessionCancelResponse(sessionId, WookExitSessionEntity.STATUS_CANCELED);
+                return new SessionCancelResponse(sessionId, STATUS_CANCELED);
             }
             if (active.isTerminal()) {
                 return new SessionCancelResponse(sessionId, active.status);
             }
             active.canceled.set(true);
-            active.status = WookExitSessionEntity.STATUS_CANCELED;
+            active.status = STATUS_CANCELED;
             handleToAbort = active.activeStreamHandle;
             performedCancel = true;
             resultingStatus = active.status;
@@ -694,7 +624,7 @@ public class WookExitService {
     public void shutdown() {
         shuttingDown.set(true);
         cleanupExecutor.shutdownNow();
-        for (ActiveExitSession session : activeSessions.values()) {
+        for (ActiveExitSession session : sessions.values()) {
             session.canceled.set(true);
             session.abortActiveStreamHandle();
             Future<?> future = session.workerFuture;
@@ -703,12 +633,14 @@ public class WookExitService {
             }
             session.markStreamDone();
             session.timelineWriter.closeAndCleanupStaging();
+            deleteSessionFiles(session);
         }
-        activeSessions.clear();
+        sessions.clear();
+        latestByOwner.clear();
         sessionExecutor.shutdownNow();
     }
 
-    // --- Background Session Execution ---
+    // --- Background Worker ---
 
     private void runSession(ActiveExitSession session) {
         session.workerStarted.set(true);
@@ -737,59 +669,41 @@ public class WookExitService {
                 finalizeCanceledOrFailedSession(session);
                 return;
             }
-
             if (outcome.status() == OutcomeStatus.FAILED) {
                 String code = outcome.errorCode() != null ? outcome.errorCode() : "UPSTREAM_ERROR";
                 String message = outcome.errorMessage() != null
                         ? outcome.errorMessage()
                         : "Python 출차 분석에 실패했습니다.";
-                recordFatalFailure(session, code, message, true);
+                recordFatalFailure(session, code, message);
                 finalizeCanceledOrFailedSession(session);
                 return;
             }
-
             if (outcome.status() == OutcomeStatus.HANDLED_FAILURE) {
                 finalizeCanceledOrFailedSession(session);
                 return;
             }
 
-            // source_complete 도착 및 모든 선행 seat_departed DB 트랜잭션 확정 이후 최종 검증
             boolean initialValidated;
-            int failedApplyCount;
             synchronized (session.stateLock) {
                 initialValidated = session.initialValidated;
-                failedApplyCount = session.failedApplyCount;
             }
-
             if (!initialValidated) {
                 recordFatalFailure(
                         session,
                         "INITIAL_VALIDATION_MISSING",
-                        "초기 상태 검증(initial_validated) 없이 분석이 종료되었습니다.",
-                        true);
+                        "초기 상태 검증(initial_validated) 없이 분석이 종료되었습니다.");
                 finalizeCanceledOrFailedSession(session);
                 return;
             }
 
-            if (failedApplyCount > 0) {
-                recordFatalFailure(
-                        session,
-                        "PARTIAL_DB_APPLY_FAILED",
-                        "일부 주차면 이탈 DB 반영에 실패했습니다(" + failedApplyCount + "건). 처리 로그를 확인해 주세요.",
-                        false);
-                finalizeCanceledOrFailedSession(session);
-                return;
-            }
-
-            // 정상 분석 완료 -> 불변 timeline.json 원자적 게시 후 COMPLETED 전환
             finalizeCompletedSession(session);
         } catch (Throwable unexpected) {
             if (!session.canceled.get()) {
-                log.error("출차 분석 세션 처리 중 예기치 못한 오류: sessionId={}", session.sessionId, unexpected);
+                log.error("출차 분석 세션 처리 중 오류 sessionId={}", session.sessionId, unexpected);
                 String msg = (unexpected.getMessage() == null || unexpected.getMessage().isBlank())
                         ? "출차 분석 처리 중 내부 오류가 발생했습니다."
                         : unexpected.getMessage();
-                recordFatalFailure(session, "INTERNAL_ERROR", msg, true);
+                recordFatalFailure(session, "INTERNAL_ERROR", msg);
             }
             finalizeCanceledOrFailedSession(session);
         } finally {
@@ -797,7 +711,6 @@ public class WookExitService {
             session.timelineWriter.closeAndCleanupStaging();
             session.workerRunning.set(false);
             releaseActiveSlotOnce(session);
-            // 워커 종료와 DB 마일스톤 저장이 모두 확정된 뒤 terminal complete 이벤트를 게시한다.
             emitCompleteIfNeededAndCloseStream(session);
         }
     }
@@ -807,19 +720,16 @@ public class WookExitService {
             if (session.canceled.get() || session.isTerminal()) {
                 return StreamDecision.CANCELED;
             }
-            if (session.seenSeqs.contains(event.seq())) {
+            if (!session.seenSeqs.add(event.seq())) {
                 return StreamDecision.CONTINUE;
             }
-            if (session.seenSeqs.size() >= maxSeenSeqsPerSession) {
+            if (session.seenSeqs.size() > maxSeenSeqsPerSession) {
                 recordFatalFailureLocked(
                         session,
                         "SEQ_TRACKING_LIMIT_EXCEEDED",
-                        "Python 이벤트 시퀀스 추적 한도(" + maxSeenSeqsPerSession + ")를 초과했습니다.",
-                        true);
+                        "Python 이벤트 시퀀스 추적 한도를 초과했습니다.");
                 return StreamDecision.HANDLED_FAILURE;
             }
-            session.seenSeqs.add(event.seq());
-
             if (event.videoTimeMs() != null && event.videoTimeMs() > session.maxObservedVideoTimeMs) {
                 session.maxObservedVideoTimeMs = event.videoTimeMs();
             }
@@ -842,7 +752,7 @@ public class WookExitService {
         boolean mismatch = (data.path("matched").isBoolean() && !data.path("matched").asBoolean())
                 || (data.path("valid").isBoolean() && !data.path("valid").asBoolean());
         if (mismatch) {
-            recordFatalFailure(session, CODE_INITIAL_STATE_MISMATCH, MSG_INITIAL_STATE_MISMATCH, true);
+            recordFatalFailure(session, CODE_INITIAL_STATE_MISMATCH, MSG_INITIAL_STATE_MISMATCH);
             return StreamDecision.HANDLED_FAILURE;
         }
 
@@ -852,41 +762,23 @@ public class WookExitService {
                 return StreamDecision.CANCELED;
             }
             if (!session.canAppendEvents(1)) {
-                recordFatalFailureLocked(session, "EVENT_LIMIT_EXCEEDED", "세션 이벤트 보관 한도를 초과했습니다.", true);
+                recordFatalFailureLocked(session, "EVENT_LIMIT_EXCEEDED", "세션 이벤트 보관 한도를 초과했습니다.");
                 return StreamDecision.HANDLED_FAILURE;
             }
             session.initialValidated = true;
-            session.status = WookExitSessionEntity.STATUS_ANALYZING;
+            session.status = STATUS_ANALYZING;
             eventSeq = session.appendEvent("initial_validated", event.videoTimeMs(), data);
         }
 
         try {
             session.timelineWriter.appendEvent(eventSeq, "initial_validated", event.videoTimeMs(), data);
         } catch (TimelineLimitExceededException limit) {
-            recordFatalFailure(session, limit.getCode(), limit.getMessage(), true);
+            recordFatalFailure(session, limit.getCode(), limit.getMessage());
             return StreamDecision.HANDLED_FAILURE;
         } catch (IOException ioError) {
-            recordFatalFailure(session, "TIMELINE_WRITE_ERROR", "타임라인 기록에 실패했습니다: " + ioError.getMessage(), true);
+            recordFatalFailure(session, "TIMELINE_WRITE_ERROR", "타임라인 기록에 실패했습니다.");
             return StreamDecision.HANDLED_FAILURE;
         }
-
-        // VALIDATING -> ANALYZING 마일스톤만 DB 반영
-        persistenceService.updateSessionMilestone(new SessionMilestoneUpdate(
-                session.sessionId,
-                WookExitSessionEntity.STATUS_ANALYZING,
-                null,
-                null,
-                null,
-                null,
-                null,
-                eventSeq,
-                false,
-                null,
-                null,
-                null,
-                null,
-                null,
-                false));
         return StreamDecision.CONTINUE;
     }
 
@@ -900,34 +792,27 @@ public class WookExitService {
             }
             if (!session.initialValidated) {
                 recordFatalFailureLocked(
-                        session,
-                        "INVALID_EVENT",
-                        "initial_validated 이전에 tracking_frame을 수신할 수 없습니다.",
-                        true);
+                        session, "INVALID_EVENT", "initial_validated 이전에 tracking_frame을 수신할 수 없습니다.");
                 return StreamDecision.HANDLED_FAILURE;
             }
             if (!session.canAppendEvents(1)) {
-                recordFatalFailureLocked(session, "EVENT_LIMIT_EXCEEDED", "세션 이벤트 보관 한도를 초과했습니다.", true);
+                recordFatalFailureLocked(session, "EVENT_LIMIT_EXCEEDED", "세션 이벤트 보관 한도를 초과했습니다.");
                 return StreamDecision.HANDLED_FAILURE;
             }
 
             if (ptsMs > session.maxObservedVideoTimeMs) {
                 session.maxObservedVideoTimeMs = ptsMs;
             }
-            JsonNode processedUntilNode = data.path("processed_until_ms");
-            if (processedUntilNode.isNumber() && Double.isFinite(processedUntilNode.asDouble())) {
-                long processedMs = Math.round(processedUntilNode.asDouble());
-                if (processedMs >= 0L) {
-                    session.processedUntilMs = session.processedUntilMs == null
-                            ? processedMs
-                            : Math.max(session.processedUntilMs, processedMs);
-                    if (processedMs > session.maxObservedVideoTimeMs) {
-                        session.maxObservedVideoTimeMs = processedMs;
-                    }
+            Long processedMs = parseOptionalNonNegativeLong(data.path("processed_until_ms"));
+            if (processedMs != null) {
+                session.processedUntilMs = session.processedUntilMs == null
+                        ? processedMs
+                        : Math.max(session.processedUntilMs, processedMs);
+                if (processedMs > session.maxObservedVideoTimeMs) {
+                    session.maxObservedVideoTimeMs = processedMs;
                 }
             }
 
-            // tracking_frame은 추적 상태와 타임라인만 기록하며 DB 반영이나 저장 성공 이벤트를 만들지 않는다.
             JsonNode tracksNode = data.path("tracks");
             if (tracksNode.isArray()) {
                 for (JsonNode track : tracksNode) {
@@ -942,238 +827,100 @@ public class WookExitService {
                     if (vs == null) {
                         continue;
                     }
-                    String analysisVehicleId = extractOptionalText(track, "analysis_vehicle_id");
-                    if (analysisVehicleId != null) {
-                        vs.analysisVehicleId = analysisVehicleId;
-                    }
-                    String trackId = extractOptionalText(track, "track_id");
-                    if (trackId != null) {
-                        vs.trackId = trackId;
-                    }
+                    String avid = extractOptionalText(track, "analysis_vehicle_id");
+                    if (avid != null) vs.analysisVehicleId = avid;
+                    String tid = extractOptionalText(track, "track_id");
+                    if (tid != null) vs.trackId = tid;
                     if (track.path("observed").isBoolean()) {
                         vs.observed = track.path("observed").asBoolean();
                     }
-                    String analysisStatus = extractOptionalText(track, "analysis_status");
-                    if (analysisStatus != null && !vs.departed) {
-                        vs.analysisStatus = analysisStatus.toUpperCase(Locale.ROOT);
+                    String status = extractOptionalText(track, "analysis_status");
+                    if (status != null && !vs.departed) {
+                        vs.analysisStatus = status;
                     }
-                    JsonNode confidence = track.path("confidence");
-                    if (confidence.isObject()) {
-                        vs.confidence = confidence;
+                    JsonNode conf = track.path("confidence");
+                    if (conf != null && conf.isObject()) {
+                        vs.confidence = conf;
                     }
                 }
             }
 
             session.processedFrames++;
-            session.appendEvent("tracking_frame", event.videoTimeMs(), data);
+            session.appendEvent("tracking_frame", ptsMs, data);
         }
 
-        // 대량 프레임은 디스크 타임라인에만 기록하며 매 프레임 DB 갱신 금지
         try {
             session.timelineWriter.appendFrame(ptsMs, data);
         } catch (TimelineLimitExceededException limit) {
-            recordFatalFailure(session, limit.getCode(), limit.getMessage(), true);
+            recordFatalFailure(session, limit.getCode(), limit.getMessage());
             return StreamDecision.HANDLED_FAILURE;
         } catch (IOException ioError) {
-            recordFatalFailure(session, "TIMELINE_WRITE_ERROR", "타임라인 프레임 기록에 실패했습니다: " + ioError.getMessage(), true);
+            recordFatalFailure(session, "TIMELINE_WRITE_ERROR", "타임라인 프레임 기록에 실패했습니다.");
             return StreamDecision.HANDLED_FAILURE;
         }
-
         return StreamDecision.CONTINUE;
     }
 
+    /**
+     * 수동 저장 모드: seat_departed를 수신하면 분석 결과와 타임라인에만 기록하고,
+     * 실제 DB 반영(EXITING / EMPTY)은 관리자의 수동 저장 요청 시 수행한다.
+     */
     private StreamDecision handleSeatDeparted(ActiveExitSession session, PythonExitEvent event) {
         JsonNode data = event.data();
-        synchronized (session.stateLock) {
-            if (session.canceled.get() || session.isTerminal()) {
-                return StreamDecision.CANCELED;
-            }
-            if (!session.initialValidated) {
-                recordFatalFailureLocked(
-                        session,
-                        "INVALID_EVENT",
-                        "initial_validated 이전에 seat_departed를 처리할 수 없습니다.",
-                        true);
-                return StreamDecision.HANDLED_FAILURE;
-            }
-        }
-
-        String analysisVehicleId = extractOptionalText(data, "analysis_vehicle_id");
-        String trackId = extractOptionalText(data, "track_id");
-        Long parkingRecordId = parseOptionalPositiveLong(data.path("parking_record_id"));
+        Long recordId = parseOptionalPositiveLong(data.path("parking_record_id"));
         Long vehicleId = parseOptionalPositiveLong(data.path("vehicle_id"));
         Long seatId = parseOptionalPositiveLong(data.path("seat_id"));
         Long detectedVideoTimeMs = parseOptionalNonNegativeLong(data.path("detected_video_time_ms"));
         if (detectedVideoTimeMs == null) {
             detectedVideoTimeMs = event.videoTimeMs();
         }
-        JsonNode confidenceNode = data.path("confidence").isObject() ? data.path("confidence") : null;
-        String confidenceJson = confidenceNode == null ? null : writeJson(confidenceNode);
+        String analysisVehicleId = extractOptionalText(data, "analysis_vehicle_id");
+        String trackId = extractOptionalText(data, "track_id");
+        JsonNode confidence = data.path("confidence").isObject() ? data.path("confidence") : null;
 
-        String pythonEventId = extractOptionalText(data, "event_id");
-        String sourceEventKey = pythonEventId != null
-                ? "py:" + pythonEventId
-                : "seq:" + event.seq() + ":rec:" + (parkingRecordId == null ? "null" : parkingRecordId);
-
-        // 1) 초기 스냅샷과 record_id / vehicle_id / seat_id 관계 검증 (Python 임의 ID 신뢰 금지)
-        ExitContextSeat snapshotSeat = seatId == null ? null : session.parkedSeatsBySeatId.get(seatId);
-        boolean snapshotMatched = snapshotSeat != null
-                && parkingRecordId != null
-                && vehicleId != null
-                && parkingRecordId.equals(snapshotSeat.parkingRecordId())
-                && vehicleId.equals(snapshotSeat.vehicleId());
-
-        if (!snapshotMatched) {
-            String reason = "seat_departed의 record_id/vehicle_id/seat_id가 초기 DB 스냅샷과 일치하지 않아 변경을 거부했습니다.";
-            WookExitApplyLogEntity failedLog = safeRecordFailedLog(
-                    session, analysisVehicleId, trackId, event.seq(), sourceEventKey,
-                    parkingRecordId, vehicleId, null, seatId, null, detectedVideoTimeMs, confidenceJson,
-                    "SNAPSHOT_MISMATCH", reason);
-
-            long departedSeq;
-            long failedSeq;
-            SeatStateSaveFailedEventData failedData = new SeatStateSaveFailedEventData(
-                    failedLog == null ? null : failedLog.getEventId(),
-                    analysisVehicleId,
-                    trackId,
-                    parkingRecordId,
-                    vehicleId,
-                    seatId,
-                    "SNAPSHOT_MISMATCH",
-                    reason);
-            synchronized (session.stateLock) {
-                if (!session.canAppendEvents(2)) {
-                    recordFatalFailureLocked(session, "EVENT_LIMIT_EXCEEDED", "세션 이벤트 보관 한도를 초과했습니다.", true);
-                    return StreamDecision.HANDLED_FAILURE;
-                }
-                session.failedApplyCount++;
-                departedSeq = session.appendEvent("seat_departed", detectedVideoTimeMs, data);
-                failedSeq = session.appendEvent("seat_state_save_failed", detectedVideoTimeMs, failedData);
-            }
-            appendTimelineEventQuietly(session, departedSeq, "seat_departed", detectedVideoTimeMs, data);
-            appendTimelineEventQuietly(session, failedSeq, "seat_state_save_failed", detectedVideoTimeMs, failedData);
-            return StreamDecision.CONTINUE;
-        }
-
-        // 2) 동일 세션·동일 주차 기록의 중복 이탈 이벤트 선차단 (되돌린 이벤트 재적용 포함)
+        long eventSeq;
         synchronized (session.stateLock) {
-            if (!session.handledRecordIds.add(parkingRecordId)) {
-                return StreamDecision.CONTINUE;
+            if (session.canceled.get() || session.isTerminal()) {
+                return StreamDecision.CANCELED;
             }
-            if (!session.canAppendEvents(2)) {
-                recordFatalFailureLocked(session, "EVENT_LIMIT_EXCEEDED", "세션 이벤트 보관 한도를 초과했습니다.", true);
+            if (!session.initialValidated) {
+                recordFatalFailureLocked(
+                        session, "INVALID_EVENT", "initial_validated 이전에 seat_departed를 수신할 수 없습니다.");
                 return StreamDecision.HANDLED_FAILURE;
             }
+            if (!session.canAppendEvents(1)) {
+                recordFatalFailureLocked(session, "EVENT_LIMIT_EXCEEDED", "세션 이벤트 보관 한도를 초과했습니다.");
+                return StreamDecision.HANDLED_FAILURE;
+            }
+
+            VehicleTrackState vs = recordId != null
+                    ? session.findVehicleByRecordId(recordId)
+                    : (seatId != null ? session.findVehicleBySeatId(seatId) : null);
+            if (vs != null
+                    && (vehicleId == null || vs.vehicleId == vehicleId)
+                    && (seatId == null || vs.originalSeatId == seatId)
+                    && !vs.departed) {
+                vs.departed = true;
+                vs.departedSourceSeq = event.seq();
+                vs.analysisStatus = RecordStatus.EXITING.name();
+                vs.detectedVideoTimeMs = detectedVideoTimeMs;
+                if (analysisVehicleId != null) vs.analysisVehicleId = analysisVehicleId;
+                if (trackId != null) vs.trackId = trackId;
+                if (confidence != null) vs.confidence = confidence;
+            }
+            eventSeq = session.appendEvent("seat_departed", detectedVideoTimeMs, data);
         }
 
-        long departedSeq;
-        synchronized (session.stateLock) {
-            departedSeq = session.appendEvent("seat_departed", detectedVideoTimeMs, data);
-        }
-        appendTimelineEventQuietly(session, departedSeq, "seat_departed", detectedVideoTimeMs, data);
-
-        // 3) 실제 DB 자동 반영 트랜잭션 실행 (트랜잭션 커밋 완료 후에만 seat_state_saved 발행)
         try {
-            ApplyDepartureOutcome outcome = persistenceService.applySeatDeparted(new ApplyDepartureCommand(
-                    session.sessionId,
-                    session.branchId,
-                    session.floorId,
-                    session.zoneId,
-                    analysisVehicleId,
-                    trackId,
-                    event.seq(),
-                    sourceEventKey,
-                    snapshotSeat.parkingRecordId(),
-                    snapshotSeat.vehicleId(),
-                    snapshotSeat.seatId(),
-                    detectedVideoTimeMs,
-                    confidenceJson));
-
-            if (outcome.duplicate()) {
-                return StreamDecision.CONTINUE;
-            }
-
-            WookExitApplyLogEntity savedLog = outcome.log();
-            SeatStateSavedEventData savedData = new SeatStateSavedEventData(
-                    savedLog.getEventId(),
-                    savedLog.getVersion(),
-                    savedLog.getApplyStatus(),
-                    savedLog.getAnalysisVehicleId(),
-                    savedLog.getTrackId(),
-                    savedLog.getParkingRecordId(),
-                    savedLog.getVehicleId(),
-                    savedLog.getPlateNumber(),
-                    savedLog.getSeatId(),
-                    savedLog.getSeatNo(),
-                    RecordStatus.EXITING.name(),
-                    OccupancyStatus.EMPTY.name(),
-                    null,
-                    null,
-                    savedLog.getDetectedVideoTimeMs(),
-                    WookExitPersistenceService.toSeoulOffset(savedLog.getAppliedAt()));
-
-            long savedSeq;
-            synchronized (session.stateLock) {
-                session.appliedCount++;
-                VehicleTrackState vs = session.findVehicleByRecordId(snapshotSeat.parkingRecordId());
-                if (vs != null) {
-                    if (analysisVehicleId != null) {
-                        vs.analysisVehicleId = analysisVehicleId;
-                    }
-                    if (trackId != null) {
-                        vs.trackId = trackId;
-                    }
-                    vs.departed = true;
-                    vs.analysisStatus = RecordStatus.EXITING.name();
-                    vs.detectedVideoTimeMs = detectedVideoTimeMs;
-                    if (confidenceNode != null) {
-                        vs.confidence = confidenceNode;
-                    }
-                    vs.applyEventId = savedLog.getEventId();
-                    vs.applyStatus = savedLog.getApplyStatus();
-                    vs.applyVersion = savedLog.getVersion();
-                }
-                savedSeq = session.appendEvent("seat_state_saved", detectedVideoTimeMs, savedData);
-            }
-            appendTimelineEventQuietly(session, savedSeq, "seat_state_saved", detectedVideoTimeMs, savedData);
-            return StreamDecision.CONTINUE;
-        } catch (Throwable applyFailure) {
-            String code = (applyFailure instanceof WookExitException we) ? we.getCode() : "DB_APPLY_FAILED";
-            String message = (applyFailure.getMessage() == null || applyFailure.getMessage().isBlank())
-                    ? "주차면 이탈 DB 반영 중 오류가 발생했습니다."
-                    : applyFailure.getMessage();
-            log.warn("출차 이탈 자동 DB 반영 실패: sessionId={}, recordId={}, code={}, message={}",
-                    session.sessionId, snapshotSeat.parkingRecordId(), code, message);
-
-            WookExitApplyLogEntity failedLog = safeRecordFailedLog(
-                    session, analysisVehicleId, trackId, event.seq(), sourceEventKey,
-                    snapshotSeat.parkingRecordId(), snapshotSeat.vehicleId(), snapshotSeat.plate(),
-                    snapshotSeat.seatId(), snapshotSeat.seatNo(), detectedVideoTimeMs, confidenceJson,
-                    code, message);
-
-            SeatStateSaveFailedEventData failedData = new SeatStateSaveFailedEventData(
-                    failedLog == null ? null : failedLog.getEventId(),
-                    analysisVehicleId,
-                    trackId,
-                    snapshotSeat.parkingRecordId(),
-                    snapshotSeat.vehicleId(),
-                    snapshotSeat.seatId(),
-                    code,
-                    message);
-
-            long failedSeq;
-            synchronized (session.stateLock) {
-                session.failedApplyCount++;
-                VehicleTrackState vs = session.findVehicleByRecordId(snapshotSeat.parkingRecordId());
-                if (vs != null) {
-                    vs.applyEventId = failedLog == null ? null : failedLog.getEventId();
-                    vs.applyStatus = WookExitApplyLogEntity.STATUS_FAILED;
-                }
-                failedSeq = session.appendEvent("seat_state_save_failed", detectedVideoTimeMs, failedData);
-            }
-            appendTimelineEventQuietly(session, failedSeq, "seat_state_save_failed", detectedVideoTimeMs, failedData);
-            return StreamDecision.CONTINUE;
+            session.timelineWriter.appendEvent(eventSeq, "seat_departed", detectedVideoTimeMs, data);
+        } catch (TimelineLimitExceededException limit) {
+            recordFatalFailure(session, limit.getCode(), limit.getMessage());
+            return StreamDecision.HANDLED_FAILURE;
+        } catch (IOException ioError) {
+            recordFatalFailure(session, "TIMELINE_WRITE_ERROR", "타임라인 기록에 실패했습니다.");
+            return StreamDecision.HANDLED_FAILURE;
         }
+        return StreamDecision.CONTINUE;
     }
 
     private StreamDecision handleTrackDisappeared(ActiveExitSession session, PythonExitEvent event) {
@@ -1184,29 +931,24 @@ public class WookExitService {
                 return StreamDecision.CANCELED;
             }
             if (!session.canAppendEvents(1)) {
-                recordFatalFailureLocked(session, "EVENT_LIMIT_EXCEEDED", "세션 이벤트 보관 한도를 초과했습니다.", true);
+                recordFatalFailureLocked(session, "EVENT_LIMIT_EXCEEDED", "세션 이벤트 보관 한도를 초과했습니다.");
                 return StreamDecision.HANDLED_FAILURE;
             }
             Long recordId = parseOptionalPositiveLong(data.path("parking_record_id"));
             Long seatId = parseOptionalPositiveLong(data.path("seat_id"));
-            if (seatId == null) {
-                seatId = parseOptionalPositiveLong(data.path("original_seat_id"));
-            }
             VehicleTrackState vs = recordId != null
                     ? session.findVehicleByRecordId(recordId)
                     : (seatId != null ? session.findVehicleBySeatId(seatId) : null);
             if (vs != null) {
                 vs.disappeared = true;
                 vs.disappearedVideoTimeMs = event.videoTimeMs();
-                vs.observed = false;
-                String trackId = extractOptionalText(data, "track_id");
-                if (trackId != null) {
-                    vs.trackId = trackId;
-                }
             }
             eventSeq = session.appendEvent("track_disappeared", event.videoTimeMs(), data);
         }
-        appendTimelineEventQuietly(session, eventSeq, "track_disappeared", event.videoTimeMs(), data);
+        try {
+            session.timelineWriter.appendEvent(eventSeq, "track_disappeared", event.videoTimeMs(), data);
+        } catch (IOException | TimelineLimitExceededException ignored) {
+        }
         return StreamDecision.CONTINUE;
     }
 
@@ -1216,28 +958,18 @@ public class WookExitService {
             if (session.canceled.get() || session.isTerminal()) {
                 return StreamDecision.CANCELED;
             }
-            if (!session.canAppendEvents(1)) {
-                recordFatalFailureLocked(session, "EVENT_LIMIT_EXCEEDED", "세션 이벤트 보관 한도를 초과했습니다.", true);
-                return StreamDecision.HANDLED_FAILURE;
+            if (data.path("total_frames").isIntegralNumber()) {
+                session.totalFrames = data.path("total_frames").asInt();
             }
-            JsonNode processedNode = data.path("processed_frames");
-            if (processedNode.isIntegralNumber() && processedNode.asInt() >= 0) {
-                session.processedFrames = Math.max(session.processedFrames, processedNode.asInt());
-            }
-            JsonNode totalNode = data.path("total_frames");
-            if (totalNode.isIntegralNumber() && totalNode.asInt() > 0) {
-                session.totalFrames = totalNode.asInt();
-            }
-            Long processedUntil = parseOptionalNonNegativeLong(data.path("processed_until_ms"));
-            if (processedUntil != null) {
+            Long processedMs = parseOptionalNonNegativeLong(data.path("processed_until_ms"));
+            if (processedMs != null) {
                 session.processedUntilMs = session.processedUntilMs == null
-                        ? processedUntil
-                        : Math.max(session.processedUntilMs, processedUntil);
-                if (processedUntil > session.maxObservedVideoTimeMs) {
-                    session.maxObservedVideoTimeMs = processedUntil;
-                }
+                        ? processedMs
+                        : Math.max(session.processedUntilMs, processedMs);
             }
-            session.appendEvent("progress", event.videoTimeMs(), data);
+            if (session.canAppendEvents(1)) {
+                session.appendEvent("progress", event.videoTimeMs(), data);
+            }
         }
         return StreamDecision.CONTINUE;
     }
@@ -1248,18 +980,9 @@ public class WookExitService {
             if (session.canceled.get() || session.isTerminal()) {
                 return StreamDecision.CANCELED;
             }
-            Long processedUntil = parseOptionalNonNegativeLong(data.path("processed_until_ms"));
-            if (processedUntil != null) {
-                session.processedUntilMs = session.processedUntilMs == null
-                        ? processedUntil
-                        : Math.max(session.processedUntilMs, processedUntil);
-                if (processedUntil > session.maxObservedVideoTimeMs) {
-                    session.maxObservedVideoTimeMs = processedUntil;
-                }
-            }
-            Long durationMs = parseOptionalNonNegativeLong(data.path("duration_ms"));
-            if (durationMs != null && durationMs > session.maxObservedVideoTimeMs) {
-                session.maxObservedVideoTimeMs = durationMs;
+            Long duration = parseOptionalNonNegativeLong(data.path("duration_ms"));
+            if (duration != null) {
+                session.durationMs = duration;
             }
             session.sourceCompleted = true;
         }
@@ -1268,31 +991,15 @@ public class WookExitService {
 
     private StreamDecision handlePythonError(ActiveExitSession session, PythonExitEvent event) {
         JsonNode data = event.data();
-        String rawCode = extractOptionalText(data, "code");
-        String code = rawCode == null ? "PYTHON_ERROR" : rawCode;
-        String rawMessage = extractOptionalText(data, "message");
-        String message = rawMessage == null ? "Python 출차 분석 중 오류가 발생했습니다." : rawMessage;
-        boolean fatal = data.path("fatal").asBoolean(true);
-
-        if (CODE_INITIAL_STATE_MISMATCH.equalsIgnoreCase(code)) {
-            code = CODE_INITIAL_STATE_MISMATCH;
+        String code = extractOptionalText(data, "code");
+        String message = extractOptionalText(data, "message");
+        if (CODE_INITIAL_STATE_MISMATCH.equals(code)) {
             message = MSG_INITIAL_STATE_MISMATCH;
-            fatal = true;
         }
-
-        if (fatal) {
-            recordFatalFailure(session, code, message, true);
-            return StreamDecision.HANDLED_FAILURE;
-        }
-
-        synchronized (session.stateLock) {
-            if (!session.canAppendEvents(1)) {
-                recordFatalFailureLocked(session, "EVENT_LIMIT_EXCEEDED", "세션 이벤트 보관 한도를 초과했습니다.", true);
-                return StreamDecision.HANDLED_FAILURE;
-            }
-            session.appendEvent("error", event.videoTimeMs(), new ErrorEventData(code, message, false));
-        }
-        return StreamDecision.CONTINUE;
+        if (code == null) code = "PYTHON_ERROR";
+        if (message == null) message = "Python 출차 분석 중 오류가 발생했습니다.";
+        recordFatalFailure(session, code, message);
+        return StreamDecision.HANDLED_FAILURE;
     }
 
     private StreamDecision handleAuxiliaryEvent(ActiveExitSession session, PythonExitEvent event) {
@@ -1300,394 +1007,139 @@ public class WookExitService {
             if (session.canceled.get() || session.isTerminal()) {
                 return StreamDecision.CANCELED;
             }
-            if (!session.canAppendEvents(1)) {
-                recordFatalFailureLocked(session, "EVENT_LIMIT_EXCEEDED", "세션 이벤트 보관 한도를 초과했습니다.", true);
-                return StreamDecision.HANDLED_FAILURE;
+            if (session.canAppendEvents(1)) {
+                session.appendEvent(event.type(), event.videoTimeMs(), event.data());
             }
-            session.appendEvent(event.type(), event.videoTimeMs(), event.data());
         }
         return StreamDecision.CONTINUE;
+    }
+
+    private void recordFatalFailure(ActiveExitSession session, String code, String message) {
+        synchronized (session.stateLock) {
+            recordFatalFailureLocked(session, code, message);
+        }
+    }
+
+    private void recordFatalFailureLocked(ActiveExitSession session, String code, String message) {
+        if (session.canceled.get() || session.isTerminal()) {
+            return;
+        }
+        session.status = STATUS_FAILED;
+        session.fatalErrorCode = code;
+        session.fatalErrorMessage = message;
+        session.appendEvent("error", null, new ErrorEventData(code, message, true));
     }
 
     private void finalizeCompletedSession(ActiveExitSession session) {
         long durationMs;
         synchronized (session.stateLock) {
-            if (session.canceled.get() || session.isTerminal()) {
-                return;
-            }
-            durationMs = Math.max(0L, session.maxObservedVideoTimeMs);
+            durationMs = session.durationMs != null ? session.durationMs : session.maxObservedVideoTimeMs;
         }
-
-        FinalizedTimeline finalized;
         try {
-            finalized = session.timelineWriter.finalizeAtomically(durationMs, session.initialSnapshot);
-        } catch (TimelineLimitExceededException limit) {
-            recordFatalFailure(session, limit.getCode(), limit.getMessage(), true);
-            finalizeCanceledOrFailedSession(session);
-            return;
-        } catch (IOException ioError) {
-            recordFatalFailure(
-                    session,
-                    "TIMELINE_FINALIZE_FAILED",
-                    "분석 완료 후 타임라인 생성에 실패했습니다: " + ioError.getMessage(),
-                    true);
-            finalizeCanceledOrFailedSession(session);
-            return;
-        }
-
-        synchronized (capacityLock) {
-            long maxDisk = storageService.getMaxStorageDiskBytes();
-            long targetBeforeAdd = maxDisk - finalized.timelineBytes();
-            if (trackedDiskBytes.get() > targetBeforeAdd) {
-                reclaimMediaDiskSpaceLocked(targetBeforeAdd, session.sessionId);
+            FinalizedTimeline finalized = session.timelineWriter.finalizeAtomically(
+                    durationMs, session.initialSnapshot);
+            synchronized (capacityLock) {
+                trackedDiskBytes.addAndGet(finalized.timelineBytes());
             }
-            if (trackedDiskBytes.get() + finalized.timelineBytes() > maxDisk) {
-                WookExitStorageService.deleteQuietly(finalized.timelineFile());
-                recordFatalFailure(
-                        session,
-                        "STORAGE_LIMIT_EXCEEDED",
-                        "타임라인 디스크 보관 한도를 초과했습니다.",
-                        true);
-                finalizeCanceledOrFailedSession(session);
-                return;
-            }
-            trackedDiskBytes.addAndGet(finalized.timelineBytes());
-        }
-
-        String vehiclesJson;
-        int processedFrames;
-        Integer totalFrames;
-        Long processedUntilMs;
-        long lastSeq;
-        synchronized (session.stateLock) {
-            if (session.canceled.get() || session.isTerminal()) {
-                WookExitStorageService.deleteQuietly(finalized.timelineFile());
-                trackedDiskBytes.addAndGet(-finalized.timelineBytes());
-                return;
-            }
-            session.timelineFile = finalized.timelineFile();
-            session.timelineSizeBytes = finalized.timelineBytes();
-            session.timelineReady = true;
-            session.durationMs = durationMs;
-            session.status = WookExitSessionEntity.STATUS_COMPLETED;
-            session.finishedInstant = Instant.now();
-            vehiclesJson = writeJson(snapshotVehiclesLocked(session));
-            processedFrames = session.processedFrames;
-            totalFrames = session.totalFrames;
-            processedUntilMs = session.processedUntilMs;
-            lastSeq = session.getLastEventSeq() + 1L;
-        }
-
-        LocalDateTime expiresAt = persistenceService.nowSeoul().plus(mediaRetention);
-        persistenceService.updateSessionMilestone(new SessionMilestoneUpdate(
-                session.sessionId,
-                WookExitSessionEntity.STATUS_COMPLETED,
-                vehiclesJson,
-                processedFrames,
-                totalFrames,
-                processedUntilMs,
-                durationMs,
-                lastSeq,
-                true,
-                null,
-                null,
-                finalized.timelineFile().toAbsolutePath().toString(),
-                finalized.timelineBytes(),
-                expiresAt,
-                true));
-    }
-
-    private void finalizeCanceledOrFailedSession(ActiveExitSession session) {
-        String finalStatus;
-        String errorCode;
-        String errorMessage;
-        long durationMs;
-        int processedFrames;
-        Integer totalFrames;
-        Long processedUntilMs;
-        String vehiclesJson;
-        FinalizedTimeline finalized = null;
-
-        synchronized (session.stateLock) {
-            durationMs = Math.max(0L, session.maxObservedVideoTimeMs);
-        }
-        // 실패·취소된 세션도 수집된 시점 타임라인이 있으면 불변 파일로 마감해 복귀 조회에 활용한다.
-        try {
-            finalized = session.timelineWriter.finalizeAtomically(durationMs, session.initialSnapshot);
-            trackedDiskBytes.addAndGet(finalized.timelineBytes());
-        } catch (Throwable ignored) {
-            session.timelineWriter.closeAndCleanupStaging();
-        }
-
-        synchronized (session.stateLock) {
-            if (session.canceled.get()) {
-                session.status = WookExitSessionEntity.STATUS_CANCELED;
-            } else if (!WookExitSessionEntity.STATUS_FAILED.equals(session.status)) {
-                session.status = WookExitSessionEntity.STATUS_FAILED;
-            }
-            if (finalized != null) {
+            synchronized (session.stateLock) {
                 session.timelineFile = finalized.timelineFile();
                 session.timelineSizeBytes = finalized.timelineBytes();
                 session.timelineReady = true;
+                session.durationMs = durationMs;
+                session.status = STATUS_COMPLETED;
+                session.finishedInstant = Instant.now();
             }
-            session.durationMs = durationMs;
-            session.finishedInstant = Instant.now();
-            finalStatus = session.status;
-            errorCode = session.fatalErrorCode;
-            errorMessage = session.fatalErrorMessage;
-            processedFrames = session.processedFrames;
-            totalFrames = session.totalFrames;
-            processedUntilMs = session.processedUntilMs;
-            vehiclesJson = writeJson(snapshotVehiclesLocked(session));
+        } catch (IOException | TimelineLimitExceededException e) {
+            recordFatalFailure(session, "TIMELINE_FINALIZE_ERROR", "출차 타임라인 확정에 실패했습니다.");
+            finalizeCanceledOrFailedSession(session);
         }
+    }
 
-        LocalDateTime expiresAt = persistenceService.nowSeoul().plus(mediaRetention);
-        persistenceService.updateSessionMilestone(new SessionMilestoneUpdate(
-                session.sessionId,
-                finalStatus,
-                vehiclesJson,
-                processedFrames,
-                totalFrames,
-                processedUntilMs,
-                durationMs,
-                session.getLastEventSeq() + 1L,
-                true,
-                errorCode,
-                errorMessage,
-                finalized == null ? null : finalized.timelineFile().toAbsolutePath().toString(),
-                finalized == null ? null : finalized.timelineBytes(),
-                expiresAt,
-                true));
+    private void finalizeCanceledOrFailedSession(ActiveExitSession session) {
+        synchronized (session.stateLock) {
+            if (!session.isTerminal()) {
+                session.status = session.canceled.get() ? STATUS_CANCELED : STATUS_FAILED;
+            }
+            if (session.finishedInstant == null) {
+                session.finishedInstant = Instant.now();
+            }
+        }
     }
 
     private void emitCompleteIfNeededAndCloseStream(ActiveExitSession session) {
         synchronized (session.stateLock) {
             if (!session.completeEmitted) {
+                session.completeEmitted = true;
                 String mediaUrl = hasReadableFile(session.mediaFile)
                         ? BASE_PATH + "/sessions/" + session.sessionId + "/media"
                         : null;
-                String timelineUrl = (session.timelineReady && hasReadableFile(session.timelineFile))
+                String timelineUrl = session.timelineReady && hasReadableFile(session.timelineFile)
                         ? BASE_PATH + "/sessions/" + session.sessionId + "/timeline"
                         : null;
-                CompleteEventData completeData = new CompleteEventData(
-                        session.status,
-                        session.processedFrames,
-                        session.processedUntilMs,
+                session.appendEvent(
+                        "complete",
                         session.durationMs,
-                        session.appliedCount,
-                        session.failedApplyCount,
-                        mediaUrl,
-                        timelineUrl,
-                        session.fatalErrorCode,
-                        session.fatalErrorMessage);
-                session.appendEvent("complete", session.durationMs, completeData);
-                session.completeEmitted = true;
+                        new CompleteEventData(
+                                session.status,
+                                session.processedFrames,
+                                session.processedUntilMs,
+                                session.durationMs,
+                                session.appliedCount,
+                                0,
+                                mediaUrl,
+                                timelineUrl,
+                                session.fatalErrorCode,
+                                session.fatalErrorMessage));
             }
-            session.markStreamDone();
         }
+        session.markStreamDone();
     }
 
-    private void recordFatalFailure(ActiveExitSession session, String code, String message, boolean emitErrorEvent) {
+    private SessionStatusResponse buildSessionStatusResponse(ActiveExitSession session) {
         synchronized (session.stateLock) {
-            recordFatalFailureLocked(session, code, message, emitErrorEvent);
-        }
-    }
-
-    private void recordFatalFailureLocked(ActiveExitSession session, String code, String message, boolean emitErrorEvent) {
-        if (session.canceled.get() || session.isTerminal()) {
-            return;
-        }
-        session.status = WookExitSessionEntity.STATUS_FAILED;
-        session.fatalErrorCode = code;
-        session.fatalErrorMessage = message;
-        if (emitErrorEvent) {
-            session.appendEvent("error", session.maxObservedVideoTimeMs > 0 ? session.maxObservedVideoTimeMs : null,
-                    new ErrorEventData(code, message, true));
-        }
-    }
-
-    private WookExitApplyLogEntity safeRecordFailedLog(
-            ActiveExitSession session,
-            String analysisVehicleId,
-            String trackId,
-            long sourceSeq,
-            String sourceEventKey,
-            Long parkingRecordId,
-            Long vehicleId,
-            String plate,
-            Long seatId,
-            String seatNo,
-            Long detectedVideoTimeMs,
-            String confidenceJson,
-            String failureCode,
-            String failureReason) {
-        try {
-            return persistenceService.recordFailedApplyLog(
+            String mediaUrl = hasReadableFile(session.mediaFile)
+                    ? BASE_PATH + "/sessions/" + session.sessionId + "/media"
+                    : null;
+            String timelineUrl = session.timelineReady && hasReadableFile(session.timelineFile)
+                    ? BASE_PATH + "/sessions/" + session.sessionId + "/timeline"
+                    : null;
+            List<VehicleAnalysisResult> vehicles = new ArrayList<>(session.vehiclesByRecordId.size());
+            for (VehicleTrackState vs : session.vehiclesByRecordId.values()) {
+                vehicles.add(vs.toDto());
+            }
+            SessionErrorInfo error = session.fatalErrorCode == null
+                    ? null
+                    : new SessionErrorInfo(session.fatalErrorCode, session.fatalErrorMessage);
+            return new SessionStatusResponse(
                     session.sessionId,
+                    session.status,
                     session.branchId,
                     session.floorId,
                     session.zoneId,
-                    analysisVehicleId,
-                    trackId,
-                    sourceSeq,
-                    sourceEventKey,
-                    parkingRecordId,
-                    vehicleId,
-                    plate,
-                    seatId,
-                    seatNo,
-                    detectedVideoTimeMs,
-                    confidenceJson,
-                    failureCode,
-                    failureReason);
-        } catch (Throwable logFailure) {
-            log.warn("실패 반영 로그 저장 실패: sessionId={}, error={}", session.sessionId, logFailure.getMessage());
-            return null;
+                    session.zoneName,
+                    mediaUrl,
+                    timelineUrl,
+                    session.initialSnapshot,
+                    new SessionProgressInfo(
+                            session.processedFrames,
+                            session.totalFrames,
+                            session.processedUntilMs,
+                            session.durationMs,
+                            session.getLastEventSeq()),
+                    List.copyOf(vehicles),
+                    List.copyOf(session.applyLogs),
+                    error);
         }
-    }
-
-    private void appendTimelineEventQuietly(
-            ActiveExitSession session, long eventSeq, String type, Long videoTimeMs, Object data) {
-        try {
-            session.timelineWriter.appendEvent(eventSeq, type, videoTimeMs, data);
-        } catch (Throwable ignored) {
-        }
-    }
-
-    // --- Status & Streaming Helpers ---
-
-    private SessionStatusResponse buildSessionStatusResponse(
-            WookExitSessionEntity entity,
-            ActiveExitSession active) {
-        boolean workerStillRunning = active != null && active.workerRunning.get();
-        List<ApplyLogItem> applyLogs = persistenceService.loadApplyLogsWithUndoStatus(entity, workerStillRunning);
-
-        String status;
-        int processedFrames;
-        Integer totalFrames;
-        Long processedUntilMs;
-        Long durationMs;
-        long lastEventSeq;
-        List<VehicleAnalysisResult> vehicles;
-        SessionErrorInfo error;
-        String mediaUrl;
-        String timelineUrl;
-        ExitContext initialSnapshot;
-
-        if (active != null) {
-            synchronized (active.stateLock) {
-                status = active.status;
-                processedFrames = active.processedFrames;
-                totalFrames = active.totalFrames;
-                processedUntilMs = active.processedUntilMs;
-                durationMs = active.durationMs;
-                lastEventSeq = active.getLastEventSeq();
-                vehicles = snapshotVehiclesLocked(active);
-                error = active.fatalErrorCode == null
-                        ? null
-                        : new SessionErrorInfo(active.fatalErrorCode, active.fatalErrorMessage);
-                mediaUrl = hasReadableFile(active.mediaFile)
-                        ? BASE_PATH + "/sessions/" + entity.getSessionId() + "/media"
-                        : null;
-                timelineUrl = (active.timelineReady && hasReadableFile(active.timelineFile))
-                        ? BASE_PATH + "/sessions/" + entity.getSessionId() + "/timeline"
-                        : null;
-                initialSnapshot = active.initialSnapshot;
-            }
-        } else {
-            status = entity.getStatus();
-            processedFrames = entity.getProcessedFrames();
-            totalFrames = entity.getTotalFrames();
-            processedUntilMs = entity.getProcessedUntilMs();
-            durationMs = entity.getDurationMs();
-            lastEventSeq = entity.getLastEventSeq();
-            initialSnapshot = parseExitContext(entity.getInitialSnapshotJson());
-            vehicles = parseVehiclesOrSeedFromSnapshot(entity.getVehiclesJson(), initialSnapshot, applyLogs);
-            error = entity.getErrorCode() == null
-                    ? null
-                    : new SessionErrorInfo(entity.getErrorCode(), entity.getErrorMessage());
-            mediaUrl = hasReadableFile(entity.getMediaPath())
-                    ? BASE_PATH + "/sessions/" + entity.getSessionId() + "/media"
-                    : null;
-            timelineUrl = hasReadableFile(entity.getTimelinePath())
-                    ? BASE_PATH + "/sessions/" + entity.getSessionId() + "/timeline"
-                    : null;
-        }
-
-        // DB 처리 로그 기준으로 각 차량 행의 최신 apply_status/apply_version 정합성 동기화
-        if (!applyLogs.isEmpty() && !vehicles.isEmpty()) {
-            Map<Long, ApplyLogItem> latestLogByRecord = new LinkedHashMap<>();
-            for (ApplyLogItem logItem : applyLogs) {
-                if (logItem.parkingRecordId() != null) {
-                    latestLogByRecord.put(logItem.parkingRecordId(), logItem);
-                }
-            }
-            List<VehicleAnalysisResult> synced = new ArrayList<>(vehicles.size());
-            for (VehicleAnalysisResult v : vehicles) {
-                ApplyLogItem logItem = v.parkingRecordId() == null ? null : latestLogByRecord.get(v.parkingRecordId());
-                if (logItem != null) {
-                    synced.add(new VehicleAnalysisResult(
-                            v.analysisVehicleId(),
-                            v.trackId(),
-                            v.parkingRecordId(),
-                            v.vehicleId(),
-                            v.plate(),
-                            v.originalSeatId(),
-                            v.originalSeatNo(),
-                            v.analysisStatus(),
-                            v.observed(),
-                            v.departed(),
-                            v.detectedVideoTimeMs(),
-                            v.disappeared(),
-                            v.disappearedVideoTimeMs(),
-                            v.confidence(),
-                            logItem.eventId(),
-                            logItem.applyStatus(),
-                            logItem.version()));
-                } else {
-                    synced.add(v);
-                }
-            }
-            vehicles = synced;
-        }
-
-        return new SessionStatusResponse(
-                entity.getSessionId(),
-                status,
-                entity.getBranchId(),
-                entity.getFloorId(),
-                entity.getZoneId(),
-                entity.getZoneName(),
-                mediaUrl,
-                timelineUrl,
-                initialSnapshot,
-                new SessionProgressInfo(
-                        processedFrames,
-                        totalFrames,
-                        processedUntilMs,
-                        durationMs,
-                        lastEventSeq),
-                vehicles,
-                applyLogs,
-                error);
     }
 
     private void streamInMemorySessionEvents(
-            ActiveExitSession session,
-            long afterSeq,
-            HttpServletResponse response) {
+            ActiveExitSession session, long afterSeq, HttpServletResponse response) {
         long cursor = afterSeq;
         while (!shuttingDown.get()) {
             List<ReactEventEnvelope> batch = new ArrayList<>();
             boolean done;
             synchronized (session.eventLogLock) {
-                int size = session.eventLog.size();
-                int startIndex = (int) Math.min(cursor, size);
-                while (startIndex > 0 && session.eventLog.get(startIndex - 1).eventSeq() > cursor) {
-                    startIndex--;
-                }
-                for (int i = startIndex; i < size; i++) {
-                    ReactEventEnvelope env = session.eventLog.get(i);
+                for (ReactEventEnvelope env : session.eventLog) {
                     if (env.eventSeq() > cursor) {
                         batch.add(env);
                     }
@@ -1717,7 +1169,6 @@ public class WookExitService {
                 out.flush();
                 response.flushBuffer();
             } catch (IOException clientDisconnected) {
-                // 페이지 이동·GET 연결 종료는 분석을 취소하지 않는다.
                 return;
             }
 
@@ -1727,74 +1178,78 @@ public class WookExitService {
         }
     }
 
-    private WookExitSessionEntity requireOwnedSessionEntity(LoginUser loginUser, String sessionId) {
+    private ActiveExitSession requireOwnedSession(LoginUser loginUser, String sessionId) {
         if (sessionId == null || sessionId.isBlank()) {
+            persistenceService.verifyAdmin(loginUser);
             throw WookExitException.sessionNotFound();
         }
-        WookExitSessionEntity entity = persistenceService.findSessionEntity(sessionId)
-                .orElseThrow(WookExitException::sessionNotFound);
-        persistenceService.verifyAdminSessionOwnership(loginUser, entity.getAdminId(), entity.getBranchId());
-        return entity;
+        ActiveExitSession session = sessions.get(sessionId);
+        if (session == null) {
+            persistenceService.verifyAdmin(loginUser);
+            throw WookExitException.sessionNotFound();
+        }
+        persistenceService.verifyAdminSessionOwnership(loginUser, session.ownerAdminId, session.branchId);
+        return session;
     }
 
-    // --- Cleanup & Quota Management (DB 반영 이력은 절대 삭제하지 않음) ---
+    private WookAnalysisVideoExportService requireExportService() {
+        WookAnalysisVideoExportService exportService = exportServiceProvider.getIfAvailable();
+        if (exportService == null) {
+            throw WookExitException.serviceUnavailable(
+                    "EXPORT_SERVICE_UNAVAILABLE", "분석 영상 생성 서비스가 활성화되어 있지 않습니다.");
+        }
+        return exportService;
+    }
 
-    private void cleanupExpiredResourcesSafe() {
+    private AuthorizedAdminBranch resolveExportOwner(LoginUser loginUser, String sessionId) {
+        if (sessionId == null || sessionId.isBlank()) {
+            persistenceService.verifyAdmin(loginUser);
+            throw WookExitException.sessionNotFound();
+        }
+        ActiveExitSession session = sessions.get(sessionId);
+        if (session != null) {
+            persistenceService.verifyAdminSessionOwnership(loginUser, session.ownerAdminId, session.branchId);
+            return new AuthorizedAdminBranch(session.ownerAdminId, session.branchId);
+        }
+        return persistenceService.resolveAuthorizedAdmin(loginUser, null);
+    }
+
+    private void cleanupExpiredSessionsSafe() {
         try {
             synchronized (capacityLock) {
-                cleanupExpiredMediaAndMemoryLocked();
+                cleanupExpiredSessionsLocked();
             }
         } catch (Throwable ignored) {
         }
     }
 
-    private void cleanupExpiredMediaAndMemoryLocked() {
-        // 1) 만료된 미디어·타임라인 파일만 디스크에서 정리 (PostgreSQL 반영 로그는 보존)
-        List<WookExitSessionEntity> expired = persistenceService.findSessionsWithExpiredMedia();
-        for (WookExitSessionEntity entity : expired) {
-            if (hasActiveExportReaders(entity.getSessionId())) {
-                continue;
-            }
-            ActiveExitSession active = activeSessions.get(entity.getSessionId());
-            if (active != null && (active.workerRunning.get()
-                    || active.activeMediaReaders.get() > 0
-                    || active.activeTimelineReaders.get() > 0)) {
-                continue;
-            }
-            deleteSessionMediaFilesOnly(entity, active);
-        }
-
-        // 2) 오래된 종료 세션만 메모리 캐시에서 제거 (DB에는 영구 보관)
+    private void cleanupExpiredSessionsLocked() {
         Instant now = Instant.now();
-        for (ActiveExitSession session : List.copyOf(activeSessions.values())) {
-            boolean evictable;
+        for (ActiveExitSession session : List.copyOf(sessions.values())) {
+            boolean expired;
             synchronized (session.stateLock) {
-                evictable = !session.workerRunning.get()
-                        && session.isTerminal()
-                        && session.finishedInstant != null
-                        && Duration.between(session.finishedInstant, now).compareTo(inMemorySessionTtl) >= 0
-                        && session.activeSubscribers.get() == 0
-                        && session.activeMediaReaders.get() == 0
-                        && session.activeTimelineReaders.get() == 0;
+                if (session.workerRunning.get() || !session.isTerminal() || session.finishedInstant == null
+                        || session.activeSubscribers.get() > 0
+                        || session.activeMediaReaders.get() > 0
+                        || session.activeTimelineReaders.get() > 0) {
+                    continue;
+                }
+                Duration ttl = STATUS_COMPLETED.equals(session.status) ? completedSessionTtl : finishedSessionTtl;
+                expired = Duration.between(session.finishedInstant, now).compareTo(ttl) >= 0;
             }
-            if (evictable) {
-                activeSessions.remove(session.sessionId, session);
+            if (expired) {
+                evictSessionLocked(session);
             }
         }
     }
 
-    private void evictOldestFinishedMemorySessionsLocked(int count, String protectedSessionId) {
-        if (count <= 0) {
-            return;
-        }
+    private void evictOldestFinishedSessionsLocked(int count, String protectedSessionId) {
+        if (count <= 0) return;
         List<ActiveExitSession> candidates = new ArrayList<>();
-        for (ActiveExitSession s : activeSessions.values()) {
-            if (s.sessionId.equals(protectedSessionId)) {
-                continue;
-            }
+        for (ActiveExitSession s : sessions.values()) {
+            if (s.sessionId.equals(protectedSessionId)) continue;
             synchronized (s.stateLock) {
-                if (!s.workerRunning.get()
-                        && s.isTerminal()
+                if (!s.workerRunning.get() && s.isTerminal()
                         && s.activeSubscribers.get() == 0
                         && s.activeMediaReaders.get() == 0
                         && s.activeTimelineReaders.get() == 0) {
@@ -1803,72 +1258,69 @@ public class WookExitService {
             }
         }
         candidates.sort(Comparator.comparing(s -> s.finishedInstant == null ? Instant.EPOCH : s.finishedInstant));
-        int evicted = 0;
+        for (int i = 0; i < candidates.size() && i < count; i++) {
+            evictSessionLocked(candidates.get(i));
+        }
+    }
+
+    private void reclaimDiskSpaceLocked(long targetBytes, String protectedSessionId) {
+        List<ActiveExitSession> candidates = new ArrayList<>();
+        for (ActiveExitSession s : sessions.values()) {
+            if (s.sessionId.equals(protectedSessionId)) continue;
+            synchronized (s.stateLock) {
+                if (!s.workerRunning.get() && s.isTerminal()
+                        && s.activeSubscribers.get() == 0
+                        && s.activeMediaReaders.get() == 0
+                        && s.activeTimelineReaders.get() == 0) {
+                    candidates.add(s);
+                }
+            }
+        }
+        candidates.sort(Comparator.comparing(s -> s.finishedInstant == null ? Instant.EPOCH : s.finishedInstant));
         for (ActiveExitSession c : candidates) {
-            if (evicted >= count) {
-                break;
-            }
-            activeSessions.remove(c.sessionId, c);
-            evicted++;
+            if (trackedDiskBytes.get() <= targetBytes) break;
+            evictSessionLocked(c);
         }
     }
 
-    private void reclaimMediaDiskSpaceLocked(long targetBytes, String protectedSessionId) {
-        List<WookExitSessionEntity> candidates = persistenceService.findFinishedSessionsWithMediaOldestFirst();
-        for (WookExitSessionEntity entity : candidates) {
-            if (trackedDiskBytes.get() <= targetBytes) {
-                break;
-            }
-            if (entity.getSessionId().equals(protectedSessionId)
-                    || hasActiveExportReaders(entity.getSessionId())) {
-                continue;
-            }
-            ActiveExitSession active = activeSessions.get(entity.getSessionId());
-            if (active != null && (active.workerRunning.get()
-                    || active.activeMediaReaders.get() > 0
-                    || active.activeTimelineReaders.get() > 0)) {
-                continue;
-            }
-            deleteSessionMediaFilesOnly(entity, active);
+    private void evictSessionLocked(ActiveExitSession session) {
+        synchronized (session.stateLock) {
+            if (session.retired) return;
+            session.retired = true;
         }
-    }
-
-    private void deleteSessionMediaFilesOnly(WookExitSessionEntity entity, ActiveExitSession active) {
-        long freed = 0L;
-        if (entity.getMediaPath() != null) {
-            freed += WookExitStorageService.deleteAndMeasureFreedBytes(Path.of(entity.getMediaPath()));
-        }
-        if (entity.getTimelinePath() != null) {
-            freed += WookExitStorageService.deleteAndMeasureFreedBytes(Path.of(entity.getTimelinePath()));
-        }
-        if (freed > 0L) {
-            final long freedBytes = freed;
-            trackedDiskBytes.updateAndGet(cur -> Math.max(0L, cur - freedBytes));
-        }
-        if (active != null) {
-            synchronized (active.stateLock) {
-                active.mediaFile = null;
-                active.timelineFile = null;
-                active.timelineReady = false;
-            }
-        }
-        // DB에서 미디어 경로만 지우고, 세션·초기 스냅샷·반영 로그는 절대 삭제하지 않는다.
-        persistenceService.clearExpiredMediaPaths(entity.getSessionId());
+        sessions.remove(session.sessionId, session);
+        latestByOwner.remove(new AdminBranchKey(session.ownerAdminId, session.branchId), session);
+        deleteSessionFiles(session);
         WookAnalysisVideoExportService exportService = exportServiceProvider.getIfAvailable();
         if (exportService != null) {
-            exportService.expireSessionExports(WookAnalysisVideoExportEntity.TYPE_EXIT, entity.getSessionId());
+            exportService.expireSessionExports(WookAnalysisVideoExportService.TYPE_EXIT, session.sessionId);
+        }
+    }
+
+    private void deleteSessionFiles(ActiveExitSession session) {
+        Path media;
+        Path timeline;
+        synchronized (session.stateLock) {
+            media = session.mediaFile;
+            timeline = session.timelineFile;
+            session.mediaFile = null;
+            session.timelineFile = null;
+            session.timelineReady = false;
+        }
+        long freed = 0L;
+        if (media != null) freed += WookExitStorageService.deleteAndMeasureFreedBytes(media);
+        if (timeline != null) freed += WookExitStorageService.deleteAndMeasureFreedBytes(timeline);
+        if (freed > 0L) {
+            final long f = freed;
+            trackedDiskBytes.updateAndGet(cur -> Math.max(0L, cur - f));
         }
     }
 
     private boolean tryAcquireActiveSlot() {
         while (true) {
             int current = activeSessionCount.get();
-            if (current >= maxActiveSessions) {
-                return false;
-            }
-            if (activeSessionCount.compareAndSet(current, current + 1)) {
-                return true;
-            }
+            if (current >= maxActiveSessions) return false;
+            if (activeSessionCount.compareAndSet(current, current + 1)) return true;
         }
     }
 
@@ -1876,81 +1328,6 @@ public class WookExitService {
         if (session.slotReleased.compareAndSet(false, true)) {
             activeSessionCount.decrementAndGet();
         }
-    }
-
-    // --- Serialization & Parsing Helpers ---
-
-    private List<VehicleAnalysisResult> snapshotVehicles(ActiveExitSession session) {
-        synchronized (session.stateLock) {
-            return snapshotVehiclesLocked(session);
-        }
-    }
-
-    private List<VehicleAnalysisResult> snapshotVehiclesLocked(ActiveExitSession session) {
-        List<VehicleAnalysisResult> rows = new ArrayList<>(session.vehiclesByRecordId.size());
-        for (VehicleTrackState vs : session.vehiclesByRecordId.values()) {
-            rows.add(vs.toDto());
-        }
-        return rows;
-    }
-
-    private ExitContext parseExitContext(String json) {
-        if (json == null || json.isBlank()) {
-            return null;
-        }
-        try {
-            return jsonMapper.readValue(json, ExitContext.class);
-        } catch (JacksonException e) {
-            return null;
-        }
-    }
-
-    private List<VehicleAnalysisResult> parseVehiclesOrSeedFromSnapshot(
-            String vehiclesJson,
-            ExitContext snapshot,
-            List<ApplyLogItem> applyLogs) {
-        if (vehiclesJson != null && !vehiclesJson.isBlank()) {
-            try {
-                return jsonMapper.readValue(vehiclesJson, VEHICLE_LIST_TYPE);
-            } catch (JacksonException ignored) {
-            }
-        }
-        if (snapshot == null || snapshot.seats() == null) {
-            return List.of();
-        }
-        Map<Long, ApplyLogItem> logsByRecord = new LinkedHashMap<>();
-        for (ApplyLogItem logItem : applyLogs) {
-            if (logItem.parkingRecordId() != null) {
-                logsByRecord.put(logItem.parkingRecordId(), logItem);
-            }
-        }
-        List<VehicleAnalysisResult> rows = new ArrayList<>();
-        for (ExitContextSeat seat : snapshot.seats()) {
-            if (seat.parkingRecordId() == null) {
-                continue;
-            }
-            ApplyLogItem logItem = logsByRecord.get(seat.parkingRecordId());
-            boolean departed = logItem != null && !WookExitApplyLogEntity.STATUS_FAILED.equals(logItem.applyStatus());
-            rows.add(new VehicleAnalysisResult(
-                    logItem == null ? null : logItem.analysisVehicleId(),
-                    logItem == null ? null : logItem.trackId(),
-                    seat.parkingRecordId(),
-                    seat.vehicleId(),
-                    seat.plate(),
-                    seat.seatId(),
-                    seat.seatNo(),
-                    departed ? RecordStatus.EXITING.name() : RecordStatus.PARKED.name(),
-                    null,
-                    departed,
-                    logItem == null ? null : logItem.detectedVideoTimeMs(),
-                    false,
-                    null,
-                    logItem == null ? null : logItem.confidence(),
-                    logItem == null ? null : logItem.eventId(),
-                    logItem == null ? null : logItem.applyStatus(),
-                    logItem == null ? null : logItem.version()));
-        }
-        return rows;
     }
 
     private String writeJson(Object value) {
@@ -1963,28 +1340,20 @@ public class WookExitService {
 
     private static long resolveFramePtsMs(JsonNode data, Long fallbackVideoTimeMs) {
         Long pts = parseOptionalNonNegativeLong(data.path("pts_ms"));
-        if (pts != null) {
-            return pts;
-        }
+        if (pts != null) return pts;
         return fallbackVideoTimeMs != null ? fallbackVideoTimeMs : 0L;
     }
 
     private static String extractOptionalText(JsonNode node, String field) {
-        if (node == null) {
-            return null;
-        }
+        if (node == null) return null;
         JsonNode value = node.path(field);
-        if (value.isMissingNode() || value.isNull()) {
-            return null;
-        }
+        if (value.isMissingNode() || value.isNull()) return null;
         String text = value.asString("").trim();
         return text.isEmpty() ? null : text;
     }
 
     private static Long parseOptionalPositiveLong(JsonNode node) {
-        if (node == null || node.isMissingNode() || node.isNull()) {
-            return null;
-        }
+        if (node == null || node.isMissingNode() || node.isNull()) return null;
         if (node.isIntegralNumber()) {
             long val = node.asLong();
             return val > 0L ? val : null;
@@ -1993,48 +1362,24 @@ public class WookExitService {
     }
 
     private static Long parseOptionalNonNegativeLong(JsonNode node) {
-        if (node == null || node.isMissingNode() || node.isNull()) {
-            return null;
-        }
+        if (node == null || node.isMissingNode() || node.isNull()) return null;
         if (node.isIntegralNumber()) {
             long val = node.asLong();
             return val >= 0L ? val : null;
         }
         if (node.isNumber()) {
             double val = node.asDouble();
-            if (Double.isFinite(val) && val >= 0.0) {
-                return Math.round(val);
-            }
+            if (Double.isFinite(val) && val >= 0.0) return Math.round(val);
         }
         return null;
-    }
-
-    private static boolean hasReadableFile(String pathStr) {
-        if (pathStr == null || pathStr.isBlank()) {
-            return false;
-        }
-        return hasReadableFile(Path.of(pathStr));
     }
 
     private static boolean hasReadableFile(Path path) {
         return path != null && Files.isRegularFile(path) && Files.isReadable(path);
     }
 
-    private static MediaType parseMediaType(String raw) {
-        if (raw == null || raw.isBlank()) {
-            return MediaType.parseMediaType("video/mp4");
-        }
-        try {
-            return MediaType.parseMediaType(raw);
-        } catch (IllegalArgumentException e) {
-            return MediaType.parseMediaType("video/mp4");
-        }
-    }
-
     private static String safeFilename(String original, String fallback) {
-        if (original == null || original.isBlank()) {
-            return fallback;
-        }
+        if (original == null || original.isBlank()) return fallback;
         String base = Path.of(original).getFileName().toString().replaceAll("[^a-zA-Z0-9._-]", "_");
         return base.isBlank() ? fallback : base;
     }
@@ -2048,7 +1393,8 @@ public class WookExitService {
         };
     }
 
-    // --- Inner State Classes ---
+    private record AdminBranchKey(Long adminId, Long branchId) {
+    }
 
     private static final class VehicleTrackState {
         final long parkingRecordId;
@@ -2062,6 +1408,7 @@ public class WookExitService {
         String analysisStatus = RecordStatus.PARKED.name();
         Boolean observed;
         boolean departed;
+        long departedSourceSeq;
         Long detectedVideoTimeMs;
         boolean disappeared;
         Long disappearedVideoTimeMs;
@@ -2069,6 +1416,7 @@ public class WookExitService {
         String applyEventId;
         String applyStatus;
         Integer applyVersion;
+        ApplyLogItem savedLogItem;
 
         VehicleTrackState(ExitContextSeat seat) {
             this.parkingRecordId = seat.parkingRecordId();
@@ -2106,8 +1454,8 @@ public class WookExitService {
         final Long branchId;
         final Long floorId;
         final Long zoneId;
+        final String zoneName;
         final ExitContext initialSnapshot;
-        final Map<Long, ExitContextSeat> parkedSeatsBySeatId;
         final String exitContextJson;
         final String mediaFilename;
         final MediaType mediaType;
@@ -2115,6 +1463,7 @@ public class WookExitService {
         final int maxEventsPerSession;
 
         final Object stateLock = new Object();
+        final Object saveLock = new Object();
         final Object eventLogLock = new Object();
         final AtomicBoolean canceled = new AtomicBoolean(false);
         final AtomicBoolean workerStarted = new AtomicBoolean(false);
@@ -2126,9 +1475,9 @@ public class WookExitService {
 
         final List<ReactEventEnvelope> eventLog = new ArrayList<>();
         final Set<Long> seenSeqs = new HashSet<>();
-        final Set<Long> handledRecordIds = new HashSet<>();
         final Map<Long, VehicleTrackState> vehiclesByRecordId = new LinkedHashMap<>();
         final Map<Long, VehicleTrackState> vehiclesBySeatId = new LinkedHashMap<>();
+        final List<ApplyLogItem> applyLogs = new ArrayList<>();
 
         volatile Future<?> workerFuture;
         StreamHandle activeStreamHandle;
@@ -2138,8 +1487,9 @@ public class WookExitService {
         Path timelineFile;
         long timelineSizeBytes;
         boolean timelineReady;
+        boolean retired;
 
-        String status = WookExitSessionEntity.STATUS_VALIDATING;
+        String status = STATUS_VALIDATING;
         boolean initialValidated;
         boolean sourceCompleted;
         boolean completeEmitted;
@@ -2150,7 +1500,6 @@ public class WookExitService {
         long maxObservedVideoTimeMs;
         Long durationMs;
         int appliedCount;
-        int failedApplyCount;
         String fatalErrorCode;
         String fatalErrorMessage;
         long lastEventSeq;
@@ -2171,8 +1520,8 @@ public class WookExitService {
             this.branchId = snapshot.branchId();
             this.floorId = snapshot.floorId();
             this.zoneId = snapshot.zoneId();
+            this.zoneName = snapshot.zoneName();
             this.initialSnapshot = snapshot.exitContext();
-            this.parkedSeatsBySeatId = snapshot.parkedSeatsBySeatId();
             this.exitContextJson = exitContextJson;
             this.mediaFile = mediaFile;
             this.mediaSizeBytes = mediaSizeBytes;
@@ -2189,9 +1538,7 @@ public class WookExitService {
         }
 
         boolean isTerminal() {
-            return WookExitSessionEntity.STATUS_COMPLETED.equals(status)
-                    || WookExitSessionEntity.STATUS_FAILED.equals(status)
-                    || WookExitSessionEntity.STATUS_CANCELED.equals(status);
+            return STATUS_COMPLETED.equals(status) || STATUS_FAILED.equals(status) || STATUS_CANCELED.equals(status);
         }
 
         boolean canAppendEvents(int count) {
@@ -2225,20 +1572,14 @@ public class WookExitService {
         boolean tryAcquireSubscriber(int maxSubscribers) {
             while (true) {
                 int current = activeSubscribers.get();
-                if (current >= maxSubscribers) {
-                    return false;
-                }
-                if (activeSubscribers.compareAndSet(current, current + 1)) {
-                    return true;
-                }
+                if (current >= maxSubscribers) return false;
+                if (activeSubscribers.compareAndSet(current, current + 1)) return true;
             }
         }
 
         boolean activateStreamHandle(StreamHandle handle) {
             synchronized (stateLock) {
-                if (canceled.get() || isTerminal()) {
-                    return false;
-                }
+                if (canceled.get() || isTerminal()) return false;
                 this.activeStreamHandle = handle;
                 return true;
             }
@@ -2246,9 +1587,7 @@ public class WookExitService {
 
         void clearStreamHandle(StreamHandle handle) {
             synchronized (stateLock) {
-                if (this.activeStreamHandle == handle) {
-                    this.activeStreamHandle = null;
-                }
+                if (this.activeStreamHandle == handle) this.activeStreamHandle = null;
             }
         }
 
@@ -2258,9 +1597,7 @@ public class WookExitService {
                 handle = this.activeStreamHandle;
                 this.activeStreamHandle = null;
             }
-            if (handle != null) {
-                handle.abort();
-            }
+            if (handle != null) handle.abort();
         }
 
         VehicleTrackState findVehicleByRecordId(Long recordId) {

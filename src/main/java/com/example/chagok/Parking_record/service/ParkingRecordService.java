@@ -218,7 +218,7 @@ public class ParkingRecordService {
                 && !sameRecordSeat && !sameVehicleSeat) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "점유 중인 주차면입니다.");
         }
-        if (!seat.isActive() || seat.isRetired() || !seat.getZone().isActive() || !seat.getZone().getFloor().isActive()) {
+        if (!seat.isActive() || !seat.getZone().isActive() || !seat.getZone().getFloor().isActive()) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "사용할 수 없는 주차면입니다.");
         }
     }

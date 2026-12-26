@@ -83,8 +83,7 @@ public class WookLiveAnalysisSaveService {
         SeatEntity targetSeat = seatRepository.findByIdForUpdate(cmd.seatId())
                 .orElseThrow(() -> WookLiveAnalysisException.unprocessable(
                         "INVALID_SEAT", "DB에서 주차면을 찾을 수 없습니다."));
-        if (targetSeat.isRetired()
-                || !targetSeat.getZone().getZoneId().equals(cmd.zoneId())
+        if (!targetSeat.getZone().getZoneId().equals(cmd.zoneId())
                 || !targetSeat.getZone().getFloor().getFloorId().equals(cmd.floorId())
                 || !targetSeat.getZone().getFloor().getBranch().getBranchId().equals(cmd.branchId())) {
             throw WookLiveAnalysisException.unprocessable(

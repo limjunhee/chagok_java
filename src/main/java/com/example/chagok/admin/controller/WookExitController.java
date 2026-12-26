@@ -24,6 +24,7 @@ import org.springframework.web.server.ResponseStatusException;
 
 import com.example.chagok.admin.model.dto.WookAnalysisVideoExportDtos.ExportAcceptedResponse;
 import com.example.chagok.admin.model.dto.WookAnalysisVideoExportDtos.ExportStatusResponse;
+import com.example.chagok.admin.model.dto.WookExitDtos.ApplyLogItem;
 import com.example.chagok.admin.model.dto.WookExitDtos.SessionAcceptedResponse;
 import com.example.chagok.admin.model.dto.WookExitDtos.SessionCancelResponse;
 import com.example.chagok.admin.model.dto.WookExitDtos.SessionStatusResponse;
@@ -122,6 +123,16 @@ public class WookExitController {
         } catch (ResponseStatusException failure) {
             return buildStatusError(failure, request);
         }
+    }
+
+    @PostMapping(
+            path = "/sessions/{id}/vehicles/{recordId}/save",
+            produces = MediaType.APPLICATION_JSON_VALUE)
+    public ResponseEntity<ApplyLogItem> saveVehicleDeparture(
+            @AuthenticationPrincipal LoginUser loginUser,
+            @PathVariable("id") String sessionId,
+            @PathVariable("recordId") Long recordId) {
+        return ResponseEntity.ok(wookExitService.saveVehicleDeparture(loginUser, sessionId, recordId));
     }
 
     @PostMapping(

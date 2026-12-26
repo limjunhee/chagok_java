@@ -19,15 +19,20 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 
-import org.springframework.dao.DataIntegrityViolationException;
+import jakarta.annotation.PreDestroy;
+import lombok.extern.slf4j.Slf4j;
+
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
-import org.springframework.transaction.support.TransactionSynchronization;
-import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import com.example.chagok.admin.config.WookAdminConfig;
 import com.example.chagok.admin.model.dto.WookBulkNoticeDtos.CreateRecipientSetRequest;
@@ -42,44 +47,75 @@ import com.example.chagok.admin.model.dto.WookBulkNoticeDtos.RecipientSetRespons
 import com.example.chagok.admin.model.dto.WookBulkNoticeDtos.SendAcceptedResponse;
 import com.example.chagok.admin.model.dto.WookBulkNoticeDtos.SendStatusResponse;
 import com.example.chagok.admin.model.entity.AdminEntity;
-import com.example.chagok.admin.model.entity.WookNoticeDeliveryEntity;
-import com.example.chagok.admin.model.entity.WookNoticeRecipientSetEntity;
-import com.example.chagok.admin.model.entity.WookNoticeSendJobEntity;
 import com.example.chagok.admin.repository.WookBulkNoticeRepository;
-import com.example.chagok.admin.repository.WookNoticeDeliveryRepository;
-import com.example.chagok.admin.repository.WookNoticeRecipientSetRepository;
 import com.example.chagok.auth.service.AccessChecker;
 import com.example.chagok.config.jwt.LoginUser;
 import com.example.chagok.member.model.entity.MemberEntity;
 import com.example.chagok.member.model.entity.MemberStatus;
+import com.example.chagok.member.repository.MemberRepository;
 import com.example.chagok.notification.model.entity.PushInstallationEntity;
 import com.example.chagok.notification.model.entity.PushInstallationEntity.Platform;
+import com.example.chagok.notification.model.entity.PushSendLogEntity;
+import com.example.chagok.notification.repository.PushInstallationRepository;
+import com.example.chagok.notification.repository.PushSendLogRepository;
+import com.example.chagok.notification.service.FirebasePushSender;
 import com.example.chagok.notification.service.MemberPushInstallationService;
 
-import lombok.RequiredArgsConstructor;
-import tools.jackson.core.JacksonException;
-import tools.jackson.core.type.TypeReference;
-import tools.jackson.databind.json.JsonMapper;
-
+/**
+ * 관리자 공지 FCM 발송 서비스 (단순화 구조).
+ * - 기존 push_installation + 공용 push_send_log 테이블 1개만 사용.
+ * - 수신자 집합/발송 배치 상태는 서버 메모리에 보관하고, 기기별 실제 발송 결과는 push_send_log에 기록.
+ * - 여러 회원 동시 발송은 병렬 스레드풀로 처리한다.
+ */
+@Slf4j
 @Service
-@RequiredArgsConstructor
 public class WookBulkNoticeService {
 
     private static final int MAX_PAGE_SIZE = 100;
     private static final int MAX_TITLE_LENGTH = 100;
     private static final int MAX_BODY_LENGTH = 500;
     private static final Duration RECIPIENT_SET_TTL = Duration.ofMinutes(30);
+    private static final int MAX_CACHED_SETS = 200;
+    private static final int MAX_CACHED_BATCHES = 200;
     private static final Set<String> VALID_DEVICE_REGISTRATIONS = Set.of("ALL", "REGISTERED", "UNREGISTERED");
     private static final Set<String> VALID_PLATFORMS = Set.of("ALL", "ANDROID", "WEB");
 
     private final AccessChecker accessChecker;
     private final WookBulkNoticeRepository noticeRepository;
-    private final WookNoticeRecipientSetRepository recipientSetRepository;
-    private final WookNoticeDeliveryRepository deliveryRepository;
+    private final MemberRepository memberRepository;
+    private final PushInstallationRepository pushInstallationRepository;
+    private final PushSendLogRepository pushSendLogRepository;
     private final MemberPushInstallationService memberPushInstallationService;
-    private final WookBulkNoticeDispatchService dispatchService;
-    private final JsonMapper jsonMapper;
     private final Clock clock;
+    private final ExecutorService sendExecutor;
+
+    private final ConcurrentHashMap<String, InMemoryRecipientSet> recipientSets = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, InMemorySendBatch> sendBatches = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, String> sendIdByAdminRequest = new ConcurrentHashMap<>();
+
+    public WookBulkNoticeService(
+            AccessChecker accessChecker,
+            WookBulkNoticeRepository noticeRepository,
+            MemberRepository memberRepository,
+            PushInstallationRepository pushInstallationRepository,
+            PushSendLogRepository pushSendLogRepository,
+            MemberPushInstallationService memberPushInstallationService,
+            Clock clock) {
+        this.accessChecker = accessChecker;
+        this.noticeRepository = noticeRepository;
+        this.memberRepository = memberRepository;
+        this.pushInstallationRepository = pushInstallationRepository;
+        this.pushSendLogRepository = pushSendLogRepository;
+        this.memberPushInstallationService = memberPushInstallationService;
+        this.clock = clock;
+
+        AtomicInteger seq = new AtomicInteger(1);
+        this.sendExecutor = Executors.newFixedThreadPool(4, runnable -> {
+            Thread t = new Thread(runnable, "notice-fcm-" + seq.getAndIncrement());
+            t.setDaemon(true);
+            return t;
+        });
+    }
 
     @Transactional(readOnly = true)
     public NoticeMemberPageResponse getMembers(LoginUser loginUser, String keyword, int page, int size) {
@@ -141,17 +177,17 @@ public class WookBulkNoticeService {
                 memberPushInstallationService.isPushEnabled());
     }
 
-    @Transactional
+    @Transactional(readOnly = true)
     public RecipientSetResponse createRecipientSet(LoginUser loginUser, CreateRecipientSetRequest request) {
         AdminEntity admin = accessChecker.findAdmin(loginUser);
         if (request == null || request.selectionMode() == null || request.selectionMode().isBlank()) {
-            throw WookAdminApiException.badRequest("INVALID_SELECTION_MODE", "selectionMode는 EXPLICIT 또는 ALL_FILTERED여야 합니다.");
+            throw WookAdminApiException.badRequest(
+                    "INVALID_SELECTION_MODE", "selectionMode는 EXPLICIT 또는 ALL_FILTERED여야 합니다.");
         }
 
         String mode = request.selectionMode().trim().toUpperCase(Locale.ROOT);
         MemberSearchFilter filter = resolveMemberFilter(
                 request.keyword(), request.deviceRegistration(), request.platform());
-        String trimmedKeyword = filter.trimmedKeyword();
         List<MemberEntity> selectedMembers;
 
         switch (mode) {
@@ -243,19 +279,14 @@ public class WookBulkNoticeService {
         LocalDateTime expiresAt = now.plus(RECIPIENT_SET_TTL);
         String recipientSetId = UUID.randomUUID().toString();
 
-        WookNoticeRecipientSetEntity entity = WookNoticeRecipientSetEntity.builder()
-                .recipientSetId(recipientSetId)
-                .adminId(admin.getAdminId())
-                .selectionMode(mode)
-                .filterKeyword(trimmedKeyword.isEmpty() ? null : truncate(trimmedKeyword, 100))
-                .selectedMemberCount(snapshots.size())
-                .targetDeviceCount(targetDeviceCount)
-                .noDeviceMemberCount(noDeviceMemberCount)
-                .snapshotJson(writeJson(snapshots))
-                .expiresAt(expiresAt)
-                .createdAt(now)
-                .build();
-        recipientSetRepository.saveAndFlush(entity);
+        pruneOldEntries();
+        recipientSets.put(recipientSetId, new InMemoryRecipientSet(
+                recipientSetId,
+                admin.getAdminId(),
+                List.copyOf(snapshots),
+                targetDeviceCount,
+                noDeviceMemberCount,
+                expiresAt));
 
         return new RecipientSetResponse(
                 recipientSetId,
@@ -265,7 +296,6 @@ public class WookBulkNoticeService {
                 toSeoulOffset(expiresAt));
     }
 
-    @Transactional
     public SendAcceptedResponse createSend(LoginUser loginUser, CreateSendRequest request) {
         AdminEntity admin = accessChecker.findAdmin(loginUser);
         if (request == null) {
@@ -280,33 +310,30 @@ public class WookBulkNoticeService {
         String body = validateText(request.body(), "내용", MAX_BODY_LENGTH);
         String requestHash = sha256(recipientSetId + "\n" + title + "\n" + body);
 
-        // 1) Idempotency check before side effects
-        WookNoticeSendJobEntity existing = noticeRepository
-                .findByAdminIdAndRequestId(admin.getAdminId(), requestId)
-                .orElse(null);
-        if (existing != null) {
-            if (!existing.getRequestHash().equals(requestHash)) {
-                throw WookAdminApiException.conflict(
-                        "REQUEST_ID_CONFLICT", "같은 requestId로 서로 다른 공지 발송 요청을 보낼 수 없습니다.");
+        String idemKey = admin.getAdminId() + ":" + requestId;
+        String existingSendId = sendIdByAdminRequest.get(idemKey);
+        if (existingSendId != null) {
+            InMemorySendBatch existing = sendBatches.get(existingSendId);
+            if (existing != null) {
+                if (!existing.requestHash.equals(requestHash)) {
+                    throw WookAdminApiException.conflict(
+                            "REQUEST_ID_CONFLICT", "같은 requestId로 서로 다른 공지 발송 요청을 보낼 수 없습니다.");
+                }
+                return new SendAcceptedResponse(existing.sendId, existing.state);
             }
-            return new SendAcceptedResponse(existing.getSendId(), existing.getState());
         }
 
-        // 2) Verify recipientSet ownership & TTL
-        WookNoticeRecipientSetEntity recipientSet = recipientSetRepository.findById(recipientSetId)
-                .orElseThrow(() -> WookAdminApiException.notFound(
-                        "RECIPIENT_SET_NOT_FOUND", "발송 대상 집합을 찾을 수 없습니다."));
-        if (!recipientSet.getAdminId().equals(admin.getAdminId())) {
-            throw WookAdminApiException.forbidden(
-                    "FORBIDDEN", "다른 관리자가 생성한 발송 대상 집합은 사용할 수 없습니다.");
+        InMemoryRecipientSet recipientSet = recipientSets.get(recipientSetId);
+        if (recipientSet == null) {
+            throw WookAdminApiException.notFound("RECIPIENT_SET_NOT_FOUND", "발송 대상 집합을 찾을 수 없습니다.");
         }
-        LocalDateTime now = nowSeoul();
-        if (!recipientSet.getExpiresAt().isAfter(now)) {
+        if (!recipientSet.adminId.equals(admin.getAdminId())) {
+            throw WookAdminApiException.forbidden("FORBIDDEN", "다른 관리자가 생성한 발송 대상 집합은 사용할 수 없습니다.");
+        }
+        if (!recipientSet.expiresAt.isAfter(nowSeoul())) {
             throw WookAdminApiException.conflict(
                     "RECIPIENT_SET_EXPIRED", "발송 대상 집합의 유효기간이 만료되었습니다. 대상을 다시 확정해 주세요.");
         }
-
-        // 3) Check Firebase availability BEFORE accepting job
         if (!memberPushInstallationService.isPushEnabled()) {
             throw new WookAdminApiException(
                     HttpStatus.SERVICE_UNAVAILABLE,
@@ -314,76 +341,36 @@ public class WookBulkNoticeService {
                     "Firebase 발송이 비활성화되어 있습니다. 서버 설정을 확인해 주세요.");
         }
 
-        List<FrozenMemberSnapshot> snapshots = readSnapshots(recipientSet.getSnapshotJson());
         String sendId = UUID.randomUUID().toString();
-        boolean hasDevices = recipientSet.getTargetDeviceCount() > 0;
-        String initialState = hasDevices ? "QUEUED" : "COMPLETED";
+        InMemorySendBatch batch = new InMemorySendBatch(
+                sendId,
+                admin.getAdminId(),
+                requestHash,
+                recipientSet.members,
+                recipientSet.targetDeviceCount,
+                recipientSet.noDeviceMemberCount);
 
-        WookNoticeSendJobEntity job = WookNoticeSendJobEntity.builder()
-                .sendId(sendId)
-                .adminId(admin.getAdminId())
-                .requestId(requestId)
-                .requestHash(requestHash)
-                .recipientSetId(recipientSetId)
-                .title(title)
-                .body(body)
-                .state(initialState)
-                .selectedMemberCount(recipientSet.getSelectedMemberCount())
-                .targetDeviceCount(recipientSet.getTargetDeviceCount())
-                .acceptedDeviceCount(0)
-                .failedDeviceCount(0)
-                .skippedDeviceCount(0)
-                .unknownDeviceCount(0)
-                .noDeviceMemberCount(recipientSet.getNoDeviceMemberCount())
-                .createdAt(now)
-                .updatedAt(now)
-                .completedAt(hasDevices ? null : now)
-                .build();
+        sendBatches.put(sendId, batch);
+        sendIdByAdminRequest.put(idemKey, sendId);
 
-        try {
-            noticeRepository.saveAndFlush(job);
-        } catch (DataIntegrityViolationException duplicate) {
-            WookNoticeSendJobEntity raced = noticeRepository
-                    .findByAdminIdAndRequestId(admin.getAdminId(), requestId)
-                    .orElseThrow(() -> WookAdminApiException.conflict("REQUEST_ID_CONFLICT", "중복 요청 충돌이 발생했습니다."));
-            if (!raced.getRequestHash().equals(requestHash)) {
-                throw WookAdminApiException.conflict(
-                        "REQUEST_ID_CONFLICT", "같은 requestId로 서로 다른 공지 발송 요청을 보낼 수 없습니다.");
-            }
-            return new SendAcceptedResponse(raced.getSendId(), raced.getState());
+        if (recipientSet.targetDeviceCount == 0) {
+            batch.state = "COMPLETED";
+            return new SendAcceptedResponse(sendId, "COMPLETED");
         }
 
-        if (hasDevices) {
-            List<WookNoticeDeliveryEntity> deliveries = new ArrayList<>(recipientSet.getTargetDeviceCount());
-            for (FrozenMemberSnapshot member : snapshots) {
-                for (FrozenDeviceSnapshot device : member.devices()) {
-                    deliveries.add(WookNoticeDeliveryEntity.builder()
-                            .sendId(sendId)
-                            .memberId(member.memberId())
-                            .memberName(member.name())
-                            .memberLoginId(member.loginId())
-                            .installationId(device.installationId())
-                            .platform(device.platform())
-                            .status("PENDING")
-                            .updatedAt(now)
-                            .build());
-                }
-            }
-            deliveryRepository.saveAllAndFlush(deliveries);
-
-            if (TransactionSynchronizationManager.isSynchronizationActive()) {
-                TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-                    @Override
-                    public void afterCommit() {
-                        dispatchService.enqueue(sendId);
-                    }
-                });
-            } else {
-                dispatchService.enqueue(sendId);
+        // 여러 회원 기기에 병렬 발송 후 단일 push_send_log 테이블에 결과 저장
+        List<CompletableFuture<Void>> futures = new ArrayList<>(recipientSet.targetDeviceCount);
+        for (FrozenMemberSnapshot member : recipientSet.members) {
+            for (FrozenDeviceSnapshot device : member.devices()) {
+                futures.add(CompletableFuture.runAsync(
+                        () -> dispatchAndLog(batch, member, device, title, body),
+                        sendExecutor));
             }
         }
+        CompletableFuture.allOf(futures.toArray(CompletableFuture[]::new)).join();
+        batch.state = "COMPLETED";
 
-        return new SendAcceptedResponse(sendId, initialState);
+        return new SendAcceptedResponse(sendId, batch.state);
     }
 
     @Transactional(readOnly = true)
@@ -391,59 +378,171 @@ public class WookBulkNoticeService {
         AdminEntity admin = accessChecker.findAdmin(loginUser);
         validatePagination(page, size);
 
-        WookNoticeSendJobEntity job = noticeRepository.findById(sendId)
-                .orElseThrow(() -> WookAdminApiException.notFound("SEND_JOB_NOT_FOUND", "공지 발송 작업을 찾을 수 없습니다."));
-        if (!job.getAdminId().equals(admin.getAdminId())) {
+        InMemorySendBatch batch = sendBatches.get(sendId);
+        if (batch == null) {
+            throw WookAdminApiException.notFound("SEND_JOB_NOT_FOUND", "공지 발송 작업을 찾을 수 없습니다.");
+        }
+        if (!batch.adminId.equals(admin.getAdminId())) {
             throw WookAdminApiException.forbidden("FORBIDDEN", "다른 관리자의 공지 발송 결과는 조회할 수 없습니다.");
         }
 
-        WookNoticeRecipientSetEntity recipientSet = recipientSetRepository.findById(job.getRecipientSetId())
-                .orElseThrow(() -> WookAdminApiException.notFound("RECIPIENT_SET_NOT_FOUND", "발송 대상 정보를 찾을 수 없습니다."));
-        List<FrozenMemberSnapshot> allMembers = readSnapshots(recipientSet.getSnapshotJson());
-        int totalElements = allMembers.size();
+        int totalElements = batch.members.size();
         int fromIdx = Math.min(page * size, totalElements);
         int toIdx = Math.min(fromIdx + size, totalElements);
-        List<FrozenMemberSnapshot> pageMembers = allMembers.subList(fromIdx, toIdx);
-
-        Map<Long, List<DeviceDeliveryResult>> devicesByMemberId = new HashMap<>();
-        if (!pageMembers.isEmpty()) {
-            List<Long> pageMemberIds = pageMembers.stream().map(FrozenMemberSnapshot::memberId).toList();
-            List<WookNoticeDeliveryEntity> deliveries =
-                    deliveryRepository.findAllBySendIdAndMemberIdInOrderByDeliveryIdAsc(sendId, pageMemberIds);
-            for (WookNoticeDeliveryEntity d : deliveries) {
-                devicesByMemberId.computeIfAbsent(d.getMemberId(), k -> new ArrayList<>())
-                        .add(new DeviceDeliveryResult(
-                                d.getInstallationId(),
-                                d.getPlatform(),
-                                d.getStatus(),
-                                d.getErrorCode(),
-                                d.getErrorMessage()));
-            }
-        }
+        List<FrozenMemberSnapshot> pageMembers = batch.members.subList(fromIdx, toIdx);
 
         List<MemberDeliveryResult> memberResults = new ArrayList<>(pageMembers.size());
         for (FrozenMemberSnapshot member : pageMembers) {
             List<DeviceDeliveryResult> devices =
-                    List.copyOf(devicesByMemberId.getOrDefault(member.memberId(), List.of()));
-            String summary = summarizeMemberStatus(devices);
+                    List.copyOf(batch.resultsByMemberId.getOrDefault(member.memberId(), List.of()));
             memberResults.add(new MemberDeliveryResult(
-                    member.memberId(), member.name(), member.loginId(), summary, devices));
+                    member.memberId(),
+                    member.name(),
+                    member.loginId(),
+                    summarizeMemberStatus(devices),
+                    devices));
         }
 
         return new SendStatusResponse(
-                job.getSendId(),
-                job.getState(),
-                job.getSelectedMemberCount(),
-                job.getTargetDeviceCount(),
-                job.getAcceptedDeviceCount(),
-                job.getFailedDeviceCount(),
-                job.getSkippedDeviceCount(),
-                job.getUnknownDeviceCount(),
-                job.getNoDeviceMemberCount(),
+                batch.sendId,
+                batch.state,
+                batch.members.size(),
+                batch.targetDeviceCount,
+                batch.acceptedCount.get(),
+                batch.failedCount.get(),
+                batch.skippedCount.get(),
+                batch.unknownCount.get(),
+                batch.noDeviceMemberCount,
                 memberResults,
                 page,
                 size,
                 totalElements);
+    }
+
+    private void dispatchAndLog(
+            InMemorySendBatch batch,
+            FrozenMemberSnapshot memberSnapshot,
+            FrozenDeviceSnapshot deviceSnapshot,
+            String title,
+            String body) {
+        String status;
+        String errorCode = null;
+        String errorMessage = null;
+        UUID logInstallationId = deviceSnapshot.installationId();
+
+        MemberEntity member = memberRepository.findById(memberSnapshot.memberId()).orElse(null);
+        if (member == null || member.getStatus() == MemberStatus.WITHDRAWN) {
+            status = PushSendLogEntity.STATUS_SKIPPED;
+            errorCode = "MEMBER_WITHDRAWN";
+            errorMessage = "탈퇴하거나 존재하지 않는 회원입니다.";
+            logInstallationId = null;
+        } else {
+            PushInstallationEntity installation = pushInstallationRepository
+                    .findById(deviceSnapshot.installationId())
+                    .orElse(null);
+            if (installation == null) {
+                status = PushSendLogEntity.STATUS_SKIPPED;
+                errorCode = "DEVICE_DELETED";
+                errorMessage = "삭제된 기기입니다.";
+                logInstallationId = null;
+            } else if (!installation.getMemberId().equals(memberSnapshot.memberId())) {
+                status = PushSendLogEntity.STATUS_SKIPPED;
+                errorCode = "DEVICE_OWNER_CHANGED";
+                errorMessage = "기기 소유자가 변경되어 발송을 건너뛰었습니다.";
+            } else {
+                try {
+                    FirebasePushSender.SendResult result =
+                            memberPushInstallationService.dispatchRawMessage(installation, title, body);
+                    switch (result) {
+                        case ACCEPTED -> status = PushSendLogEntity.STATUS_ACCEPTED;
+                        case UNREGISTERED -> {
+                            status = PushSendLogEntity.STATUS_FAILED;
+                            errorCode = "FCM_UNREGISTERED";
+                            errorMessage = "Firebase에 등록되지 않은 기기입니다.";
+                            // UNREGISTERED는 push_installation에서 방금 삭제되었으므로 FK 충돌 방지를 위해 null 기록
+                            logInstallationId = null;
+                        }
+                        case TEMPORARY_FAILURE -> {
+                            status = PushSendLogEntity.STATUS_FAILED;
+                            errorCode = "FCM_TEMPORARY_FAILURE";
+                            errorMessage = "일시적인 푸시 발송 오류가 발생했습니다.";
+                        }
+                        case DISABLED -> {
+                            status = PushSendLogEntity.STATUS_FAILED;
+                            errorCode = "FIREBASE_DISABLED";
+                            errorMessage = "Firebase 발송이 비활성화되어 있습니다.";
+                        }
+                        case FAILED -> {
+                            status = PushSendLogEntity.STATUS_FAILED;
+                            errorCode = "FCM_REJECTED";
+                            errorMessage = "Firebase가 푸시 발송을 거부했습니다.";
+                        }
+                        default -> {
+                            status = PushSendLogEntity.STATUS_UNKNOWN;
+                            errorCode = "DELIVERY_UNKNOWN";
+                            errorMessage = "발송 결과를 확인할 수 없습니다.";
+                        }
+                    }
+                } catch (Throwable unexpected) {
+                    log.warn("Notice FCM dispatch failed memberId={} installationId={}",
+                            memberSnapshot.memberId(), deviceSnapshot.installationId());
+                    status = PushSendLogEntity.STATUS_UNKNOWN;
+                    errorCode = "DELIVERY_UNKNOWN";
+                    errorMessage = "발송 결과를 확인할 수 없습니다.";
+                }
+            }
+        }
+
+        // 단일 push_send_log 테이블에 기록
+        try {
+            pushSendLogRepository.saveAndFlush(PushSendLogEntity.builder()
+                    .batchId(batch.sendId)
+                    .messageType(PushSendLogEntity.TYPE_NOTICE)
+                    .memberId(memberSnapshot.memberId())
+                    .installationId(logInstallationId)
+                    .platform(deviceSnapshot.platform().name())
+                    .title(title)
+                    .body(body)
+                    .status(status)
+                    .errorCode(errorCode)
+                    .errorMessage(errorMessage)
+                    .sentAt(nowSeoul())
+                    .build());
+        } catch (RuntimeException logFailure) {
+            log.warn("Failed to persist push_send_log batchId={}: {}", batch.sendId, logFailure.getMessage());
+        }
+
+        switch (status) {
+            case PushSendLogEntity.STATUS_ACCEPTED -> batch.acceptedCount.incrementAndGet();
+            case PushSendLogEntity.STATUS_SKIPPED -> batch.skippedCount.incrementAndGet();
+            case PushSendLogEntity.STATUS_UNKNOWN -> batch.unknownCount.incrementAndGet();
+            default -> batch.failedCount.incrementAndGet();
+        }
+        batch.addDeviceResult(
+                memberSnapshot.memberId(),
+                new DeviceDeliveryResult(
+                        deviceSnapshot.installationId(),
+                        deviceSnapshot.platform(),
+                        status,
+                        errorCode,
+                        errorMessage));
+    }
+
+    @PreDestroy
+    public void shutdown() {
+        sendExecutor.shutdownNow();
+    }
+
+    private void pruneOldEntries() {
+        LocalDateTime now = nowSeoul();
+        recipientSets.entrySet().removeIf(e -> !e.getValue().expiresAt.isAfter(now));
+        if (recipientSets.size() > MAX_CACHED_SETS) {
+            recipientSets.clear();
+        }
+        if (sendBatches.size() > MAX_CACHED_BATCHES) {
+            sendBatches.clear();
+            sendIdByAdminRequest.clear();
+        }
     }
 
     private static String summarizeMemberStatus(List<DeviceDeliveryResult> devices) {
@@ -451,21 +550,15 @@ public class WookBulkNoticeService {
             return "NO_DEVICE";
         }
         int accepted = 0;
-        int failed = 0;
         int skipped = 0;
         int unknown = 0;
-        int inProgress = 0;
         for (DeviceDeliveryResult d : devices) {
             switch (d.status()) {
                 case "ACCEPTED" -> accepted++;
-                case "FAILED" -> failed++;
                 case "SKIPPED" -> skipped++;
                 case "UNKNOWN" -> unknown++;
-                default -> inProgress++;
+                default -> { }
             }
-        }
-        if (inProgress > 0) {
-            return "PROCESSING";
         }
         int total = devices.size();
         if (accepted == total) {
@@ -519,15 +612,6 @@ public class WookBulkNoticeService {
                 trimmedKeyword, hasKeyword, pattern, deviceRegistration, filterByPlatform, platformEnum);
     }
 
-    private record MemberSearchFilter(
-            String trimmedKeyword,
-            boolean hasKeyword,
-            String pattern,
-            String deviceRegistration,
-            boolean filterByPlatform,
-            Platform platformEnum) {
-    }
-
     private static void validatePagination(int page, int size) {
         if (page < 0) {
             throw WookAdminApiException.badRequest("INVALID_PAGE", "page는 0 이상이어야 합니다.");
@@ -540,7 +624,8 @@ public class WookBulkNoticeService {
 
     private static String parseUuid(String raw, String field) {
         if (raw == null || raw.isBlank()) {
-            throw WookAdminApiException.badRequest("INVALID_" + field.toUpperCase(Locale.ROOT), field + "가 필요합니다.");
+            throw WookAdminApiException.badRequest(
+                    "INVALID_" + field.toUpperCase(Locale.ROOT), field + "가 필요합니다.");
         }
         try {
             return UUID.fromString(raw.trim()).toString();
@@ -561,26 +646,6 @@ public class WookBulkNoticeService {
         return trimmed;
     }
 
-    private static String truncate(String value, int maxLen) {
-        return value.length() <= maxLen ? value : value.substring(0, maxLen);
-    }
-
-    private String writeJson(Object value) {
-        try {
-            return jsonMapper.writeValueAsString(value);
-        } catch (JacksonException e) {
-            throw new IllegalStateException("JSON 직렬화에 실패했습니다.", e);
-        }
-    }
-
-    private List<FrozenMemberSnapshot> readSnapshots(String json) {
-        try {
-            return jsonMapper.readValue(json, new TypeReference<List<FrozenMemberSnapshot>>() {});
-        } catch (JacksonException e) {
-            throw new IllegalStateException("수신자 스냅샷 역직렬화에 실패했습니다.", e);
-        }
-    }
-
     private static String sha256(String input) {
         try {
             byte[] digest = MessageDigest.getInstance("SHA-256").digest(input.getBytes(UTF_8));
@@ -596,5 +661,62 @@ public class WookBulkNoticeService {
 
     private static OffsetDateTime toSeoulOffset(LocalDateTime localDateTime) {
         return localDateTime.atZone(WookAdminConfig.SEOUL).toOffsetDateTime();
+    }
+
+    private record MemberSearchFilter(
+            String trimmedKeyword,
+            boolean hasKeyword,
+            String pattern,
+            String deviceRegistration,
+            boolean filterByPlatform,
+            Platform platformEnum) {
+    }
+
+    private record InMemoryRecipientSet(
+            String recipientSetId,
+            Long adminId,
+            List<FrozenMemberSnapshot> members,
+            int targetDeviceCount,
+            int noDeviceMemberCount,
+            LocalDateTime expiresAt) {
+    }
+
+    private static final class InMemorySendBatch {
+        final String sendId;
+        final Long adminId;
+        final String requestHash;
+        final List<FrozenMemberSnapshot> members;
+        final int targetDeviceCount;
+        final int noDeviceMemberCount;
+
+        volatile String state = "PROCESSING";
+        final AtomicInteger acceptedCount = new AtomicInteger(0);
+        final AtomicInteger failedCount = new AtomicInteger(0);
+        final AtomicInteger skippedCount = new AtomicInteger(0);
+        final AtomicInteger unknownCount = new AtomicInteger(0);
+        final ConcurrentHashMap<Long, List<DeviceDeliveryResult>> resultsByMemberId = new ConcurrentHashMap<>();
+
+        InMemorySendBatch(
+                String sendId,
+                Long adminId,
+                String requestHash,
+                List<FrozenMemberSnapshot> members,
+                int targetDeviceCount,
+                int noDeviceMemberCount) {
+            this.sendId = sendId;
+            this.adminId = adminId;
+            this.requestHash = requestHash;
+            this.members = members;
+            this.targetDeviceCount = targetDeviceCount;
+            this.noDeviceMemberCount = noDeviceMemberCount;
+        }
+
+        void addDeviceResult(Long memberId, DeviceDeliveryResult result) {
+            resultsByMemberId.compute(memberId, (k, existing) -> {
+                List<DeviceDeliveryResult> next = existing == null ? new ArrayList<>() : new ArrayList<>(existing);
+                next.add(result);
+                return next;
+            });
+        }
     }
 }

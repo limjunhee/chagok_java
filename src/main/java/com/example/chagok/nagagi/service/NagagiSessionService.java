@@ -10,7 +10,9 @@ import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -30,7 +32,6 @@ import jakarta.servlet.http.HttpServletResponse;
 import lombok.extern.slf4j.Slf4j;
 
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.event.EventListener;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
@@ -39,6 +40,7 @@ import org.springframework.http.MediaTypeFactory;
 import org.springframework.stereotype.Service;
 import org.springframework.web.multipart.MultipartFile;
 
+import com.example.chagok.config.jwt.LoginUser;
 import com.example.chagok.nagagi.NagagiException;
 import com.example.chagok.nagagi.dto.NagagiDtos.AdminExitRequest;
 import com.example.chagok.nagagi.dto.NagagiDtos.CompletedEventData;
@@ -50,20 +52,16 @@ import com.example.chagok.nagagi.dto.NagagiDtos.SessionCancelResponse;
 import com.example.chagok.nagagi.dto.NagagiDtos.SessionDetailResponse;
 import com.example.chagok.nagagi.dto.NagagiDtos.StartedEventData;
 import com.example.chagok.nagagi.dto.NagagiDtos.StreamEventEnvelope;
-import com.example.chagok.nagagi.entity.NagagiSessionEntity;
 import com.example.chagok.nagagi.service.NagagiMediaStorageService.StoredMediaFile;
-import com.example.chagok.nagagi.service.NagagiPersistenceService.AdminExitOutcome;
 import com.example.chagok.nagagi.service.NagagiPersistenceService.AuthorizedAdminBranch;
 import com.example.chagok.nagagi.service.NagagiPersistenceService.ConfirmedDetectionCommand;
-import com.example.chagok.nagagi.service.NagagiPersistenceService.DetectionProcessOutcome;
-import com.example.chagok.nagagi.service.NagagiPersistenceService.SessionDetectionProjection;
-import com.example.chagok.nagagi.service.NagagiPersistenceService.UnreadableDetectionCommand;
+import com.example.chagok.nagagi.service.NagagiPersistenceService.ConfirmedMatchResult;
+import com.example.chagok.nagagi.service.NagagiPersistenceService.DetectionRecord;
 import com.example.chagok.nagagi.service.NagagiPythonClient.OutcomeStatus;
 import com.example.chagok.nagagi.service.NagagiPythonClient.PythonPlateEvent;
 import com.example.chagok.nagagi.service.NagagiPythonClient.StreamDecision;
 import com.example.chagok.nagagi.service.NagagiPythonClient.StreamHandle;
 import com.example.chagok.nagagi.service.NagagiPythonClient.StreamOutcome;
-import com.example.chagok.config.jwt.LoginUser;
 
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectWriter;
@@ -71,16 +69,21 @@ import tools.jackson.databind.SerializationFeature;
 import tools.jackson.databind.json.JsonMapper;
 
 /**
- * 관리자 "나가기" 세션 오케스트레이션 서비스.
- * - 서버 전용 executor가 Python OCR 분석 수명을 소유하며, 이벤트 구독 해제/페이지 이동으로 취소되지 않는다.
- * - Python seq와 클라이언트용 Spring seq를 분리해 단조 증가 및 재연결 재전송(afterSeq)을 보장한다.
- * - plate_confirmed 최초 수신 즉시 서버 Clock(Asia/Seoul) 시각을 recognizedAt으로 확정한다.
+ * 관리자 "나가기" 세션 오케스트레이션 서비스 (인메모리 세션 + 실시간 요금 계산 + 공용 push_send_log).
+ * - 별도 나가기 전용 DB 테이블 없이 서버 메모리로 페이지 이동·새로고침 복귀를 지원한다.
+ * - 이벤트 구독이 끊겨도 백그라운드 OCR 분석은 계속 진행된다.
  */
 @Slf4j
 @Service
 public class NagagiSessionService {
 
     public static final String BASE_PATH = "/api/admin/nagagi/v1";
+    public static final String STATUS_ACCEPTED = "ACCEPTED";
+    public static final String STATUS_RUNNING = "RUNNING";
+    public static final String STATUS_COMPLETED = "COMPLETED";
+    public static final String STATUS_FAILED = "FAILED";
+    public static final String STATUS_CANCELED = "CANCELED";
+
     private static final long SUBSCRIBER_WAIT_MS = 5_000L;
 
     private final NagagiPersistenceService persistenceService;
@@ -90,19 +93,20 @@ public class NagagiSessionService {
     private final ObjectWriter eventWriter;
 
     private final int maxActiveSessions;
-    private final int maxInMemorySessions;
+    private final int maxStoredSessions;
     private final int maxEventsPerSession;
     private final int maxSeenPythonSeqs;
     private final int maxSubscribersPerSession;
     private final long progressThrottleMs;
-    private final Duration mediaRetention;
-    private final Duration sessionRetention;
-    private final Duration inMemorySessionTtl;
+    private final Duration completedSessionTtl;
+    private final Duration finishedSessionTtl;
 
     private final ExecutorService sessionExecutor;
     private final ScheduledExecutorService cleanupExecutor;
 
-    private final ConcurrentHashMap<String, ActiveNagagiSession> activeSessions = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, ActiveNagagiSession> sessions = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<AdminBranchKey, ActiveNagagiSession> latestByOwner = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<OwnerRequestKey, String> sessionIdByRequest = new ConcurrentHashMap<>();
     private final Object capacityLock = new Object();
     private final AtomicInteger activeSessionCount = new AtomicInteger(0);
     private final AtomicLong trackedDiskBytes = new AtomicLong(0L);
@@ -115,14 +119,13 @@ public class NagagiSessionService {
             NagagiPushService pushService,
             JsonMapper jsonMapper,
             @Value("${app.nagagi.max-active-sessions:4}") int maxActiveSessions,
-            @Value("${app.nagagi.max-in-memory-sessions:50}") int maxInMemorySessions,
+            @Value("${app.nagagi.max-in-memory-sessions:50}") int maxStoredSessions,
             @Value("${app.nagagi.max-events-per-session:10000}") int maxEventsPerSession,
             @Value("${app.nagagi.max-seen-python-seqs:40000}") int maxSeenPythonSeqs,
             @Value("${app.nagagi.max-subscribers-per-session:8}") int maxSubscribersPerSession,
             @Value("${app.nagagi.progress-throttle-ms:250}") long progressThrottleMs,
-            @Value("${app.nagagi.media-retention:PT2H}") String mediaRetention,
-            @Value("${app.nagagi.session-retention:PT24H}") String sessionRetention,
-            @Value("${app.nagagi.in-memory-session-ttl:PT30M}") String inMemorySessionTtl,
+            @Value("${app.nagagi.media-retention:PT2H}") String completedSessionTtl,
+            @Value("${app.nagagi.in-memory-session-ttl:PT30M}") String finishedSessionTtl,
             @Value("${app.nagagi.cleanup-interval:PT1M}") String cleanupInterval) {
         this.persistenceService = persistenceService;
         this.pythonClient = pythonClient;
@@ -131,14 +134,13 @@ public class NagagiSessionService {
         this.eventWriter = jsonMapper.writer().without(SerializationFeature.INDENT_OUTPUT);
 
         this.maxActiveSessions = Math.max(1, maxActiveSessions);
-        this.maxInMemorySessions = Math.max(this.maxActiveSessions, maxInMemorySessions);
+        this.maxStoredSessions = Math.max(this.maxActiveSessions, maxStoredSessions);
         this.maxEventsPerSession = Math.max(16, maxEventsPerSession);
         this.maxSeenPythonSeqs = Math.max(this.maxEventsPerSession, maxSeenPythonSeqs);
         this.maxSubscribersPerSession = Math.max(1, maxSubscribersPerSession);
         this.progressThrottleMs = Math.max(0L, progressThrottleMs);
-        this.mediaRetention = Duration.parse(mediaRetention);
-        this.sessionRetention = Duration.parse(sessionRetention);
-        this.inMemorySessionTtl = Duration.parse(inMemorySessionTtl);
+        this.completedSessionTtl = Duration.parse(completedSessionTtl);
+        this.finishedSessionTtl = Duration.parse(finishedSessionTtl);
 
         this.sessionExecutor = Executors.newFixedThreadPool(
                 this.maxActiveSessions, daemonThreadFactory("nagagi-session-"));
@@ -147,65 +149,39 @@ public class NagagiSessionService {
 
         long cleanupPeriodMs = Math.max(1_000L, Duration.parse(cleanupInterval).toMillis());
         this.cleanupExecutor.scheduleWithFixedDelay(
-                this::cleanupExpiredResourcesSafe,
+                this::cleanupExpiredSessionsSafe,
                 cleanupPeriodMs,
                 cleanupPeriodMs,
                 TimeUnit.MILLISECONDS);
     }
 
-    /**
-     * 서버 재시작 시 이전 프로세스에서 실행 중이던 ACCEPTED/RUNNING 세션을 FAILED(SERVER_RESTARTED)로 구분 확정한다.
-     * 완료된 세션은 복원하더라도 OCR/FCM/출차를 재실행하지 않는다.
-     */
-    @EventListener(ApplicationReadyEvent.class)
-    public void recoverInterruptedSessionsOnStartup() {
-        List<NagagiSessionEntity> interrupted = persistenceService.findInFlightSessions();
-        if (interrupted != null) {
-            for (NagagiSessionEntity session : interrupted) {
-                persistenceService.updateSessionState(
-                        session.getSessionId(),
-                        NagagiSessionEntity.STATUS_FAILED,
-                        null,
-                        null,
-                        "SERVER_RESTARTED",
-                        "서버 재시작으로 출구 번호판 분석이 중단되었습니다.",
-                        true,
-                        true,
-                        null);
-            }
-        }
-    }
-
-    /**
-     * 결제 성공 자동 출차, 관리자 출차, FCM 발송 상태 변경 후 활성 세션 구독자에게 detection_updated를 즉시 전파한다.
-     */
     @EventListener
     public void onRecordStateChanged(NagagiRecordStateChangedEvent event) {
         if (event == null || event.recordId() == null) {
             return;
         }
-        List<SessionDetectionProjection> affected = persistenceService.findDetectionsByRecordId(event.recordId());
-        for (SessionDetectionProjection proj : affected) {
-            ActiveNagagiSession active = activeSessions.get(proj.sessionId());
-            if (active == null) {
-                continue;
+        for (ActiveNagagiSession session : sessions.values()) {
+            List<DetectionRecord> matching = new ArrayList<>();
+            synchronized (session.stateLock) {
+                for (DetectionRecord det : session.detectionsById.values()) {
+                    if (event.recordId().equals(det.recordId())) {
+                        matching.add(det);
+                    }
+                }
             }
-            long seq = active.appendEvent("detection_updated", proj.detection());
-            persistenceService.updateSessionState(
-                    active.sessionId, null, null, seq, null, null, false, false, null);
+            for (DetectionRecord det : matching) {
+                DetectionItem fresh = persistenceService.buildDetectionItem(det);
+                session.appendEvent("detection_updated", fresh);
+            }
         }
     }
 
-    public SessionAcceptedResponse createSession(
-            LoginUser loginUser,
-            MultipartFile file,
-            String rawRequestId) {
+    public SessionAcceptedResponse createSession(LoginUser loginUser, MultipartFile file, String rawRequestId) {
         if (shuttingDown.get()) {
             throw NagagiException.serviceUnavailable("SERVER_SHUTTING_DOWN", "서버가 종료 중입니다.");
         }
 
         AuthorizedAdminBranch admin = persistenceService.resolveAuthorizedAdmin(loginUser);
-
         if (file == null || file.isEmpty()) {
             throw NagagiException.badRequest("INVALID_VIDEO_FILE", "출구 분석용 영상 파일이 필요합니다.");
         }
@@ -217,29 +193,27 @@ public class NagagiSessionService {
             throw NagagiException.badRequest("INVALID_REQUEST_ID", "requestId 길이가 64자를 초과했습니다.");
         }
 
-        // 동일 관리자·지점·requestId 중복 업로드 멱등 처리
-        Optional<NagagiSessionEntity> existing = persistenceService
-                .findSessionByOwnerAndRequestId(admin.adminId(), admin.branchId(), requestId);
-        if (existing.isPresent()) {
-            NagagiSessionEntity e = existing.get();
-            ActiveNagagiSession active = activeSessions.get(e.getSessionId());
-            long lastSeq = active != null ? active.getLastSeq() : e.getLastSeq();
-            String status = active != null ? active.getStatus() : e.getAnalysisStatus();
-            return new SessionAcceptedResponse(
-                    e.getSessionId(),
-                    status,
-                    lastSeq,
-                    resolveMediaUrl(e, active));
+        OwnerRequestKey reqKey = new OwnerRequestKey(admin.adminId(), admin.branchId(), requestId);
+        String existingSid = sessionIdByRequest.get(reqKey);
+        if (existingSid != null) {
+            ActiveNagagiSession existing = sessions.get(existingSid);
+            if (existing != null) {
+                return new SessionAcceptedResponse(
+                        existing.sessionId,
+                        existing.getStatus(),
+                        existing.getLastSeq(),
+                        resolveMediaUrl(existing));
+            }
         }
 
         synchronized (capacityLock) {
-            cleanupExpiredMediaAndMemoryLocked();
-            if (activeSessions.size() >= maxInMemorySessions) {
-                evictOldestFinishedMemorySessionsLocked(activeSessions.size() - maxInMemorySessions + 1, null);
+            cleanupExpiredSessionsLocked();
+            if (sessions.size() >= maxStoredSessions) {
+                evictOldestFinishedSessionsLocked(sessions.size() - maxStoredSessions + 1, null);
             }
             long maxDisk = mediaStorageService.getMaxStorageDiskBytes();
             if (trackedDiskBytes.get() >= maxDisk) {
-                reclaimMediaDiskSpaceLocked(maxDisk - 1L, null);
+                reclaimDiskSpaceLocked(maxDisk - 1L, null);
             }
             if (trackedDiskBytes.get() >= maxDisk) {
                 throw NagagiException.insufficientStorage(
@@ -257,14 +231,12 @@ public class NagagiSessionService {
         ActiveNagagiSession session = null;
         boolean submitted = false;
         try {
-            // 요청 종료 전에 독립 관리 디렉터리로 영상 복사 (MultipartFile 임시 파일 의존 제거)
             storedMedia = mediaStorageService.saveUploadedVideo(sessionId, file);
-
             synchronized (capacityLock) {
                 long maxDisk = mediaStorageService.getMaxStorageDiskBytes();
                 long targetBeforeAdd = maxDisk - storedMedia.sizeBytes();
                 if (trackedDiskBytes.get() > targetBeforeAdd) {
-                    reclaimMediaDiskSpaceLocked(targetBeforeAdd, sessionId);
+                    reclaimDiskSpaceLocked(targetBeforeAdd, sessionId);
                 }
                 if (trackedDiskBytes.get() + storedMedia.sizeBytes() > maxDisk) {
                     throw NagagiException.insufficientStorage(
@@ -277,23 +249,13 @@ public class NagagiSessionService {
             String filename = safeFilename(file.getOriginalFilename(), "exit-gate.mp4");
             MediaType mediaType = MediaTypeFactory.getMediaType(filename)
                     .orElse(MediaType.parseMediaType("video/mp4"));
-            LocalDateTime initialMediaExpiresAt = persistenceService.nowSeoul().plus(mediaRetention);
-
-            persistenceService.createSessionRecord(
-                    sessionId,
-                    admin.adminId(),
-                    admin.branchId(),
-                    requestId,
-                    storedMedia.path().toAbsolutePath().toString(),
-                    mediaType.toString(),
-                    storedMedia.sizeBytes(),
-                    initialMediaExpiresAt);
 
             String mediaUrl = buildMediaUrl(sessionId);
             session = new ActiveNagagiSession(
                     sessionId,
                     admin.adminId(),
                     admin.branchId(),
+                    reqKey,
                     storedMedia.path(),
                     filename,
                     mediaType,
@@ -301,20 +263,17 @@ public class NagagiSessionService {
 
             long startedSeq = session.appendEvent(
                     "started",
-                    new StartedEventData(NagagiSessionEntity.STATUS_ACCEPTED, admin.branchId(), mediaUrl));
-            persistenceService.updateSessionState(
-                    sessionId, null, 0, startedSeq, null, null, false, false, null);
+                    new StartedEventData(STATUS_ACCEPTED, admin.branchId(), mediaUrl));
 
-            activeSessions.put(sessionId, session);
+            sessions.put(sessionId, session);
+            latestByOwner.put(new AdminBranchKey(admin.adminId(), admin.branchId()), session);
+            sessionIdByRequest.put(reqKey, sessionId);
+
             ActiveNagagiSession taskSession = session;
             session.workerFuture = sessionExecutor.submit(() -> runSession(taskSession));
             submitted = true;
 
-            return new SessionAcceptedResponse(
-                    sessionId,
-                    NagagiSessionEntity.STATUS_ACCEPTED,
-                    startedSeq,
-                    mediaUrl);
+            return new SessionAcceptedResponse(sessionId, STATUS_ACCEPTED, startedSeq, mediaUrl);
         } catch (NagagiException e) {
             throw e;
         } catch (IOException e) {
@@ -325,7 +284,9 @@ public class NagagiSessionService {
         } finally {
             if (!submitted) {
                 if (session != null) {
-                    activeSessions.remove(session.sessionId, session);
+                    sessions.remove(session.sessionId, session);
+                    latestByOwner.remove(new AdminBranchKey(session.adminId, session.branchId), session);
+                    sessionIdByRequest.remove(reqKey, session.sessionId);
                     releaseActiveSlotOnce(session);
                     session.workerRunning.set(false);
                 } else {
@@ -343,31 +304,24 @@ public class NagagiSessionService {
 
     public Optional<SessionDetailResponse> getLatestSession(LoginUser loginUser) {
         AuthorizedAdminBranch admin = persistenceService.resolveAuthorizedAdmin(loginUser);
-        return persistenceService.findLatestSession(admin.adminId(), admin.branchId())
-                .map(this::buildSessionDetail);
+        ActiveNagagiSession session = latestByOwner.get(new AdminBranchKey(admin.adminId(), admin.branchId()));
+        if (session == null) {
+            return Optional.empty();
+        }
+        return Optional.of(buildSessionDetail(session));
     }
 
     public SessionDetailResponse getSessionDetail(LoginUser loginUser, String sessionId) {
-        NagagiSessionEntity entity = persistenceService.requireOwnedSession(loginUser, sessionId);
-        return buildSessionDetail(entity);
+        ActiveNagagiSession session = requireOwnedSession(loginUser, sessionId);
+        return buildSessionDetail(session);
     }
 
     public void streamEvents(
-            LoginUser loginUser,
-            String sessionId,
-            long afterSeq,
-            HttpServletResponse response) {
+            LoginUser loginUser, String sessionId, long afterSeq, HttpServletResponse response) {
         if (afterSeq < 0) {
             throw NagagiException.badRequest("INVALID_AFTER_SEQ", "afterSeq는 0 이상이어야 합니다.");
         }
-        NagagiSessionEntity entity = persistenceService.requireOwnedSession(loginUser, sessionId);
-        ActiveNagagiSession active = activeSessions.get(sessionId);
-
-        if (active == null) {
-            // 메모리에서 내려간 완료/종료 세션 복원: OCR/FCM/출차를 재실행하지 않고 DB 결과만 재전송
-            streamPersistedTerminalReplay(entity, afterSeq, response);
-            return;
-        }
+        ActiveNagagiSession active = requireOwnedSession(loginUser, sessionId);
 
         if (!active.tryAcquireSubscriber(maxSubscribersPerSession)) {
             throw NagagiException.tooManyRequests(
@@ -382,7 +336,6 @@ public class NagagiSessionService {
             try {
                 response.flushBuffer();
             } catch (IOException clientDisconnected) {
-                // 구독 연결 종료는 분석 취소 사유가 아니다.
                 return;
             }
             streamInMemoryEvents(active, afterSeq, response);
@@ -397,67 +350,52 @@ public class NagagiSessionService {
             String rangeHeader,
             boolean headOnly,
             HttpServletResponse response) {
-        NagagiSessionEntity entity = persistenceService.requireOwnedSession(loginUser, sessionId);
-        ActiveNagagiSession active = activeSessions.get(sessionId);
-
+        ActiveNagagiSession active = requireOwnedSession(loginUser, sessionId);
         Path mediaFile;
         MediaType mediaType;
-        if (active != null) {
-            synchronized (active.stateLock) {
-                mediaFile = active.mediaFile;
-                mediaType = active.mediaType;
-            }
+        synchronized (active.stateLock) {
+            mediaFile = active.mediaFile;
+            mediaType = active.mediaType;
             active.activeMediaReaders.incrementAndGet();
-        } else {
-            mediaFile = entity.getMediaPath() == null ? null : Path.of(entity.getMediaPath());
-            mediaType = parseMediaType(entity.getMediaContentType());
         }
-
         try {
             mediaStorageService.streamMedia(mediaFile, mediaType, rangeHeader, headOnly, response);
         } finally {
-            if (active != null) {
-                active.activeMediaReaders.decrementAndGet();
-            }
+            active.activeMediaReaders.decrementAndGet();
         }
     }
 
     public DetectionItem exitDetection(
-            LoginUser loginUser,
-            String sessionId,
-            String detectionId,
-            AdminExitRequest request) {
-        if (request == null) {
-            throw NagagiException.badRequest("INVALID_REQUEST", "requestId가 포함된 요청 본문이 필요합니다.");
+            LoginUser loginUser, String sessionId, String detectionId, AdminExitRequest request) {
+        if (request == null || request.requestId() == null || request.requestId().isBlank()) {
+            throw NagagiException.badRequest("INVALID_REQUEST_ID", "requestId가 필요합니다.");
         }
-        AdminExitOutcome outcome = persistenceService.executeAdminExit(
-                loginUser, sessionId, detectionId, request.requestId());
-        return outcome.detection();
+        ActiveNagagiSession session = requireOwnedSession(loginUser, sessionId);
+        DetectionRecord det;
+        synchronized (session.stateLock) {
+            det = session.detectionsById.get(detectionId);
+        }
+        if (det == null) {
+            throw NagagiException.notFound("DETECTION_NOT_FOUND", "해당 세션에서 번호판 인식 행을 찾을 수 없습니다.");
+        }
+        return persistenceService.executeAdminExit(loginUser, det);
     }
 
-    /**
-     * 명시적인 사용자 중단만 처리한다.
-     */
     public SessionCancelResponse cancelSession(LoginUser loginUser, String sessionId) {
-        NagagiSessionEntity entity = persistenceService.requireOwnedSession(loginUser, sessionId);
-        ActiveNagagiSession active = activeSessions.get(sessionId);
-
-        if (active == null) {
-            return new SessionCancelResponse(sessionId, entity.getAnalysisStatus());
-        }
+        ActiveNagagiSession active = requireOwnedSession(loginUser, sessionId);
 
         boolean performedCancel = false;
         String resultingStatus;
         StreamHandle handleToAbort = null;
         synchronized (active.stateLock) {
             if (active.canceled.get()) {
-                return new SessionCancelResponse(sessionId, NagagiSessionEntity.STATUS_CANCELED);
+                return new SessionCancelResponse(sessionId, STATUS_CANCELED);
             }
             if (active.isTerminal()) {
                 return new SessionCancelResponse(sessionId, active.status);
             }
             active.canceled.set(true);
-            active.status = NagagiSessionEntity.STATUS_CANCELED;
+            active.status = STATUS_CANCELED;
             handleToAbort = active.activeStreamHandle;
             performedCancel = true;
             resultingStatus = active.status;
@@ -471,12 +409,11 @@ public class NagagiSessionService {
             Future<?> future = active.workerFuture;
             boolean canceledBeforeStart = future != null && future.cancel(true) && !active.workerStarted.get();
             if (canceledBeforeStart) {
-                finalizeTerminalSession(active, NagagiSessionEntity.STATUS_CANCELED, null, null);
+                finalizeTerminalSession(active, STATUS_CANCELED, null, null);
                 active.workerRunning.set(false);
                 releaseActiveSlotOnce(active);
             }
         }
-
         return new SessionCancelResponse(sessionId, resultingStatus);
     }
 
@@ -484,63 +421,35 @@ public class NagagiSessionService {
     public void shutdown() {
         shuttingDown.set(true);
         cleanupExecutor.shutdownNow();
-        for (ActiveNagagiSession session : activeSessions.values()) {
-            boolean wasInFlight;
-            synchronized (session.stateLock) {
-                wasInFlight = !session.isTerminal() && !session.canceled.get();
-            }
+        for (ActiveNagagiSession session : sessions.values()) {
             session.abortActiveStreamHandle();
             Future<?> future = session.workerFuture;
             if (future != null) {
                 future.cancel(true);
             }
-            if (wasInFlight) {
-                try {
-                    persistenceService.updateSessionState(
-                            session.sessionId,
-                            NagagiSessionEntity.STATUS_FAILED,
-                            null,
-                            session.getLastSeq(),
-                            "SERVER_SHUTDOWN",
-                            "서버 종료로 출구 번호판 분석이 중단되었습니다.",
-                            true,
-                            true,
-                            null);
-                } catch (RuntimeException ignored) {
-                }
-            }
             session.markStreamDone();
+            deleteSessionMedia(session);
         }
-        activeSessions.clear();
+        sessions.clear();
+        latestByOwner.clear();
+        sessionIdByRequest.clear();
         sessionExecutor.shutdownNow();
     }
-
-    // --- Background OCR Session Worker ---
 
     private void runSession(ActiveNagagiSession session) {
         session.workerStarted.set(true);
         try {
             synchronized (session.stateLock) {
                 if (session.canceled.get()) {
-                    finalizeTerminalSession(session, NagagiSessionEntity.STATUS_CANCELED, null, null);
+                    finalizeTerminalSession(session, STATUS_CANCELED, null, null);
                     return;
                 }
-                session.status = NagagiSessionEntity.STATUS_RUNNING;
+                session.status = STATUS_RUNNING;
             }
-            persistenceService.updateSessionState(
-                    session.sessionId,
-                    NagagiSessionEntity.STATUS_RUNNING,
-                    null,
-                    null,
-                    null,
-                    null,
-                    false,
-                    false,
-                    null);
 
             StreamHandle handle = new StreamHandle();
             if (!session.activateStreamHandle(handle)) {
-                finalizeTerminalSession(session, NagagiSessionEntity.STATUS_CANCELED, null, null);
+                finalizeTerminalSession(session, STATUS_CANCELED, null, null);
                 return;
             }
 
@@ -558,10 +467,9 @@ public class NagagiSessionService {
             }
 
             if (session.canceled.get() || outcome.status() == OutcomeStatus.CANCELED) {
-                finalizeTerminalSession(session, NagagiSessionEntity.STATUS_CANCELED, null, null);
+                finalizeTerminalSession(session, STATUS_CANCELED, null, null);
                 return;
             }
-
             if (outcome.status() == OutcomeStatus.FAILED) {
                 String code = outcome.errorCode() != null ? outcome.errorCode() : "UPSTREAM_ERROR";
                 String message = outcome.errorMessage() != null
@@ -570,13 +478,12 @@ public class NagagiSessionService {
                 emitErrorAndFinalizeFailed(session, code, message);
                 return;
             }
-
             if (outcome.status() == OutcomeStatus.HANDLED_FAILURE) {
                 synchronized (session.stateLock) {
                     if (!session.terminalFinalized) {
                         finalizeTerminalSession(
                                 session,
-                                NagagiSessionEntity.STATUS_FAILED,
+                                STATUS_FAILED,
                                 session.errorCode != null ? session.errorCode : "PYTHON_ERROR",
                                 session.errorMessage != null ? session.errorMessage : "Python 분석 오류가 발생했습니다.");
                     }
@@ -584,19 +491,12 @@ public class NagagiSessionService {
                 return;
             }
 
-            // Python completed 이벤트 정상 수신 시에만 COMPLETED 전환
-            finalizeTerminalSession(session, NagagiSessionEntity.STATUS_COMPLETED, null, null);
+            finalizeTerminalSession(session, STATUS_COMPLETED, null, null);
         } catch (Throwable unexpected) {
             if (session.canceled.get()) {
-                finalizeTerminalSession(session, NagagiSessionEntity.STATUS_CANCELED, null, null);
-            } else if (shuttingDown.get()) {
-                finalizeTerminalSession(
-                        session,
-                        NagagiSessionEntity.STATUS_FAILED,
-                        "SERVER_SHUTDOWN",
-                        "서버 종료로 출구 번호판 분석이 중단되었습니다.");
+                finalizeTerminalSession(session, STATUS_CANCELED, null, null);
             } else {
-                log.error("나가기 분석 세션 처리 중 예기치 못한 오류 sessionId={}", session.sessionId, unexpected);
+                log.error("나가기 분석 세션 처리 중 오류 sessionId={}", session.sessionId, unexpected);
                 emitErrorAndFinalizeFailed(session, "INTERNAL_ERROR", "출구 번호판 분석 처리 중 내부 오류가 발생했습니다.");
             }
         } finally {
@@ -608,7 +508,6 @@ public class NagagiSessionService {
     }
 
     private StreamDecision handlePythonEvent(ActiveNagagiSession session, PythonPlateEvent event) {
-        // 확정 이벤트를 처음 받은 그 순간의 Spring 서버 Clock(Asia/Seoul) 시각을 즉시 확보한다.
         LocalDateTime receivedAtSeoul = persistenceService.nowSeoul();
 
         synchronized (session.stateLock) {
@@ -626,24 +525,28 @@ public class NagagiSessionService {
         }
 
         return switch (event.type()) {
-            case "started" -> handleStarted(session);
+            case "started" -> {
+                synchronized (session.stateLock) {
+                    if (!session.canceled.get() && !session.isTerminal()) {
+                        session.status = STATUS_RUNNING;
+                    }
+                }
+                yield StreamDecision.CONTINUE;
+            }
             case "progress" -> handleProgress(session, event.data());
             case "plate_confirmed" -> handlePlateConfirmed(session, event, receivedAtSeoul);
             case "plate_unreadable" -> handlePlateUnreadable(session, event, receivedAtSeoul);
-            case "completed" -> handleCompleted(session);
+            case "completed" -> {
+                synchronized (session.stateLock) {
+                    if (!session.canceled.get() && !session.isTerminal()) {
+                        session.progress = 100;
+                    }
+                }
+                yield StreamDecision.COMPLETED;
+            }
             case "error" -> handlePythonError(session, event.data());
             default -> StreamDecision.CONTINUE;
         };
-    }
-
-    private StreamDecision handleStarted(ActiveNagagiSession session) {
-        synchronized (session.stateLock) {
-            if (session.canceled.get() || session.isTerminal()) {
-                return StreamDecision.CANCELED;
-            }
-            session.status = NagagiSessionEntity.STATUS_RUNNING;
-        }
-        return StreamDecision.CONTINUE;
     }
 
     private StreamDecision handleProgress(ActiveNagagiSession session, JsonNode data) {
@@ -652,210 +555,146 @@ public class NagagiSessionService {
         if (processedUntilMs == null) {
             processedUntilMs = parseOptionalNonNegativeLong(data.path("videoTimeMs"));
         }
-
         long nowMs = System.currentTimeMillis();
-        boolean shouldEmit;
-        int progressToSave = 0;
-        long seq = 0L;
         synchronized (session.stateLock) {
             if (session.canceled.get() || session.isTerminal()) {
                 return StreamDecision.CANCELED;
             }
             int effectiveProgress = Math.max(session.progress, Math.min(99, progress));
-            shouldEmit = (effectiveProgress != session.progress)
+            boolean shouldEmit = (effectiveProgress != session.progress)
                     && (nowMs - session.lastProgressEmittedMs >= progressThrottleMs || effectiveProgress >= 99);
             session.progress = effectiveProgress;
-            progressToSave = effectiveProgress;
             if (shouldEmit) {
                 session.lastProgressEmittedMs = nowMs;
-                seq = session.appendEvent("progress", new ProgressEventData(effectiveProgress, processedUntilMs));
+                session.appendEvent("progress", new ProgressEventData(effectiveProgress, processedUntilMs));
             }
-        }
-
-        if (shouldEmit) {
-            persistenceService.updateSessionState(
-                    session.sessionId, null, progressToSave, seq, null, null, false, false, null);
         }
         return StreamDecision.CONTINUE;
     }
 
     private StreamDecision handlePlateConfirmed(
-            ActiveNagagiSession session,
-            PythonPlateEvent event,
-            LocalDateTime recognizedAtSeoul) {
+            ActiveNagagiSession session, PythonPlateEvent event, LocalDateTime recognizedAtSeoul) {
         JsonNode data = event.data();
         String detectionId = extractOptionalText(data, "detectionId");
-        if (detectionId == null) {
-            detectionId = "det-" + event.seq();
-        }
+        if (detectionId == null) detectionId = "det-" + event.seq();
         String plateNumber = extractOptionalText(data, "plateNumber");
         Long videoTimeMs = parseOptionalNonNegativeLong(data.path("videoTimeMs"));
-        Double confidence = parseOptionalDouble(data.path("confidence"));
 
         synchronized (session.stateLock) {
-            if (session.canceled.get() || session.isTerminal()) {
-                return StreamDecision.CANCELED;
-            }
-            if (!session.seenDetectionIds.add(detectionId)) {
-                return StreamDecision.CONTINUE;
-            }
+            if (session.canceled.get() || session.isTerminal()) return StreamDecision.CANCELED;
+            if (!session.seenDetectionIds.add(detectionId)) return StreamDecision.CONTINUE;
         }
 
-        DetectionProcessOutcome outcome = persistenceService.recordConfirmedDetection(
+        ConfirmedMatchResult result = persistenceService.matchConfirmedDetection(
                 new ConfirmedDetectionCommand(
                         session.sessionId,
                         session.branchId,
-                        event.seq(),
                         detectionId,
                         plateNumber,
                         videoTimeMs,
-                        confidence,
                         recognizedAtSeoul));
 
-        if (!outcome.duplicate()) {
-            long seq = session.appendEvent("detection_updated", outcome.item());
-            persistenceService.updateSessionState(
-                    session.sessionId, null, null, seq, null, null, false, false, null);
+        synchronized (session.stateLock) {
+            session.detectionsById.put(detectionId, result.detection());
+        }
+        session.appendEvent("detection_updated", result.item());
 
-            // 스냅샷 및 push_request 저장 커밋 이후 OCR 루프를 막지 않고 비동기 FCM 발송
-            if (outcome.pushRequestIdToDispatch() != null) {
-                pushService.enqueue(outcome.pushRequestIdToDispatch());
-            }
+        if (result.shouldTriggerPush()) {
+            pushService.requestPaymentPushAsync(result.detection().recordId(), result.detection().memberId());
         }
         return StreamDecision.CONTINUE;
     }
 
     private StreamDecision handlePlateUnreadable(
-            ActiveNagagiSession session,
-            PythonPlateEvent event,
-            LocalDateTime recognizedAtSeoul) {
+            ActiveNagagiSession session, PythonPlateEvent event, LocalDateTime recognizedAtSeoul) {
         JsonNode data = event.data();
         String detectionId = extractOptionalText(data, "detectionId");
-        if (detectionId == null) {
-            detectionId = "det-" + event.seq();
-        }
+        if (detectionId == null) detectionId = "det-" + event.seq();
         Long videoTimeMs = parseOptionalNonNegativeLong(data.path("videoTimeMs"));
-        Double confidence = parseOptionalDouble(data.path("confidence"));
         String reason = extractOptionalText(data, "reason");
+        if (reason == null) reason = "번호판을 인식하지 못했습니다.";
 
         synchronized (session.stateLock) {
-            if (session.canceled.get() || session.isTerminal()) {
-                return StreamDecision.CANCELED;
-            }
-            if (!session.seenDetectionIds.add(detectionId)) {
-                return StreamDecision.CONTINUE;
-            }
+            if (session.canceled.get() || session.isTerminal()) return StreamDecision.CANCELED;
+            if (!session.seenDetectionIds.add(detectionId)) return StreamDecision.CONTINUE;
         }
 
-        DetectionProcessOutcome outcome = persistenceService.recordUnreadableDetection(
-                new UnreadableDetectionCommand(
-                        session.sessionId,
-                        event.seq(),
-                        detectionId,
-                        videoTimeMs,
-                        confidence,
-                        reason,
-                        recognizedAtSeoul));
-
-        if (!outcome.duplicate()) {
-            long seq = session.appendEvent("detection_updated", outcome.item());
-            persistenceService.updateSessionState(
-                    session.sessionId, null, null, seq, null, null, false, false, null);
+        DetectionRecord det = new DetectionRecord(
+                detectionId, null, NagagiPersistenceService.RECOGNITION_UNREADABLE,
+                videoTimeMs, recognizedAtSeoul, null, null, null, reason);
+        synchronized (session.stateLock) {
+            session.detectionsById.put(detectionId, det);
         }
+        session.appendEvent("detection_updated", persistenceService.buildDetectionItem(det));
         return StreamDecision.CONTINUE;
-    }
-
-    private StreamDecision handleCompleted(ActiveNagagiSession session) {
-        synchronized (session.stateLock) {
-            if (session.canceled.get() || session.isTerminal()) {
-                return StreamDecision.CANCELED;
-            }
-            session.progress = 100;
-        }
-        return StreamDecision.COMPLETED;
     }
 
     private StreamDecision handlePythonError(ActiveNagagiSession session, JsonNode data) {
         String code = extractOptionalText(data, "code");
-        if (code == null) {
-            code = "PYTHON_ERROR";
-        }
+        if (code == null) code = "PYTHON_ERROR";
         String message = extractOptionalText(data, "message");
-        if (message == null) {
-            message = "Python 출구 번호판 OCR 분석 중 오류가 발생했습니다.";
-        }
+        if (message == null) message = "Python 출구 번호판 OCR 분석 중 오류가 발생했습니다.";
         emitErrorAndFinalizeFailed(session, code, message);
         return StreamDecision.HANDLED_FAILURE;
     }
 
     private void emitErrorAndFinalizeFailed(ActiveNagagiSession session, String code, String message) {
-        long errSeq = session.appendEvent("error", new ErrorEventData(code, message));
-        persistenceService.updateSessionState(
-                session.sessionId, null, null, errSeq, code, message, true, false, null);
-        finalizeTerminalSession(session, NagagiSessionEntity.STATUS_FAILED, code, message);
+        session.appendEvent("error", new ErrorEventData(code, message));
+        finalizeTerminalSession(session, STATUS_FAILED, code, message);
     }
 
     private void finalizeTerminalSession(
-            ActiveNagagiSession session,
-            String finalStatus,
-            String errorCode,
-            String errorMessage) {
-        int finalProgress;
-        long completedSeq;
-        String mediaUrl;
+            ActiveNagagiSession session, String finalStatus, String errorCode, String errorMessage) {
         synchronized (session.stateLock) {
-            if (session.terminalFinalized) {
-                return;
-            }
+            if (session.terminalFinalized) return;
             session.terminalFinalized = true;
             session.status = finalStatus;
             session.errorCode = errorCode;
             session.errorMessage = errorMessage;
-            if (NagagiSessionEntity.STATUS_COMPLETED.equals(finalStatus)) {
+            if (STATUS_COMPLETED.equals(finalStatus)) {
                 session.progress = 100;
             }
-            finalProgress = session.progress;
             session.finishedInstant = Instant.now();
-            mediaUrl = hasReadableFile(session.mediaFile) ? buildMediaUrl(session.sessionId) : null;
-            completedSeq = session.appendEvent(
+            String mediaUrl = hasReadableFile(session.mediaFile) ? buildMediaUrl(session.sessionId) : null;
+            session.appendEvent(
                     "completed",
-                    new CompletedEventData(finalStatus, finalProgress, mediaUrl, errorCode, errorMessage));
+                    new CompletedEventData(finalStatus, session.progress, mediaUrl, errorCode, errorMessage));
         }
-
-        LocalDateTime refreshedMediaExpiry = persistenceService.nowSeoul().plus(mediaRetention);
-        persistenceService.updateSessionState(
-                session.sessionId,
-                finalStatus,
-                finalProgress,
-                completedSeq,
-                errorCode,
-                errorMessage,
-                errorCode != null || errorMessage != null,
-                true,
-                refreshedMediaExpiry);
         session.markStreamDone();
     }
 
-    // --- Event Streaming Helpers ---
+    private SessionDetailResponse buildSessionDetail(ActiveNagagiSession session) {
+        List<DetectionRecord> snapshotRows;
+        String status;
+        int progress;
+        long lastSeq;
+        String mediaUrl;
+        synchronized (session.stateLock) {
+            status = session.status;
+            progress = session.progress;
+            lastSeq = session.getLastSeq();
+            mediaUrl = hasReadableFile(session.mediaFile) ? buildMediaUrl(session.sessionId) : null;
+            snapshotRows = new ArrayList<>(session.detectionsById.values());
+        }
+        List<DetectionItem> items = new ArrayList<>(snapshotRows.size());
+        for (DetectionRecord row : snapshotRows) {
+            items.add(persistenceService.buildDetectionItem(row));
+        }
+        return new SessionDetailResponse(session.sessionId, status, progress, lastSeq, mediaUrl, items);
+    }
 
     private void streamInMemoryEvents(
-            ActiveNagagiSession session,
-            long afterSeq,
-            HttpServletResponse response) {
+            ActiveNagagiSession session, long afterSeq, HttpServletResponse response) {
         long cursor = afterSeq;
         while (!shuttingDown.get()) {
             List<StreamEventEnvelope> batch = new ArrayList<>();
             boolean done;
             synchronized (session.eventLogLock) {
                 for (StreamEventEnvelope env : session.eventLog) {
-                    if (env.seq() > cursor) {
-                        batch.add(env);
-                    }
+                    if (env.seq() > cursor) batch.add(env);
                 }
                 if (batch.isEmpty()) {
-                    if (session.streamDone) {
-                        return;
-                    }
+                    if (session.streamDone) return;
                     try {
                         session.eventLogLock.wait(SUBSCRIBER_WAIT_MS);
                     } catch (InterruptedException interrupted) {
@@ -877,252 +716,126 @@ public class NagagiSessionService {
                 out.flush();
                 response.flushBuffer();
             } catch (IOException clientDisconnected) {
-                // 구독 연결 종료는 분석을 중단하지 않는다.
                 return;
             }
 
-            if (done) {
-                return;
-            }
+            if (done) return;
         }
     }
 
-    private void streamPersistedTerminalReplay(
-            NagagiSessionEntity entity,
-            long afterSeq,
-            HttpServletResponse response) {
-        response.setStatus(HttpServletResponse.SC_OK);
-        response.setContentType("application/x-ndjson;charset=UTF-8");
-        response.setHeader(HttpHeaders.CACHE_CONTROL, "no-cache, no-transform");
-        response.setHeader("X-Accel-Buffering", "no");
+    private ActiveNagagiSession requireOwnedSession(LoginUser loginUser, String sessionId) {
+        if (sessionId == null || sessionId.isBlank()) {
+            persistenceService.resolveAuthorizedAdmin(loginUser);
+            throw NagagiException.notFound("SESSION_NOT_FOUND", "나가기 분석 세션을 찾을 수 없습니다.");
+        }
+        ActiveNagagiSession session = sessions.get(sessionId);
+        if (session == null) {
+            persistenceService.resolveAuthorizedAdmin(loginUser);
+            throw NagagiException.notFound("SESSION_NOT_FOUND", "나가기 분석 세션을 찾을 수 없습니다.");
+        }
+        persistenceService.verifyAdminSessionOwnership(loginUser, session.adminId, session.branchId);
+        return session;
+    }
 
+    private void cleanupExpiredSessionsSafe() {
         try {
-            response.flushBuffer();
-            List<DetectionItem> detections = persistenceService.loadDetectionItems(entity.getSessionId());
-            long seq = 0L;
-            OutputStream out = response.getOutputStream();
-
-            seq++;
-            if (seq > afterSeq) {
-                writeNdjsonLine(out, StreamEventEnvelope.of(
-                        entity.getSessionId(),
-                        seq,
-                        "started",
-                        new StartedEventData(
-                                NagagiSessionEntity.STATUS_ACCEPTED,
-                                entity.getBranchId(),
-                                resolveMediaUrl(entity, null))));
+            synchronized (capacityLock) {
+                cleanupExpiredSessionsLocked();
             }
-            for (DetectionItem item : detections) {
-                seq++;
-                if (seq > afterSeq) {
-                    writeNdjsonLine(out, StreamEventEnvelope.of(
-                            entity.getSessionId(), seq, "detection_updated", item));
-                }
-            }
-            if (NagagiSessionEntity.STATUS_FAILED.equals(entity.getAnalysisStatus())
-                    && entity.getErrorCode() != null) {
-                seq++;
-                if (seq > afterSeq) {
-                    writeNdjsonLine(out, StreamEventEnvelope.of(
-                            entity.getSessionId(),
-                            seq,
-                            "error",
-                            new ErrorEventData(entity.getErrorCode(), entity.getErrorMessage())));
-                }
-            }
-            long finalSeq = Math.max(seq + 1L, entity.getLastSeq());
-            if (finalSeq > afterSeq) {
-                writeNdjsonLine(out, StreamEventEnvelope.of(
-                        entity.getSessionId(),
-                        finalSeq,
-                        "completed",
-                        new CompletedEventData(
-                                entity.getAnalysisStatus(),
-                                entity.getProgress(),
-                                resolveMediaUrl(entity, null),
-                                entity.getErrorCode(),
-                                entity.getErrorMessage())));
-            }
-            out.flush();
-            response.flushBuffer();
-        } catch (IOException ignored) {
+        } catch (Throwable ignored) {
         }
     }
 
-    private void writeNdjsonLine(OutputStream out, StreamEventEnvelope env) throws IOException {
-        out.write(eventWriter.writeValueAsBytes(env));
-        out.write('\n');
-    }
-
-    private SessionDetailResponse buildSessionDetail(NagagiSessionEntity entity) {
-        ActiveNagagiSession active = activeSessions.get(entity.getSessionId());
-        String status = active != null ? active.getStatus() : entity.getAnalysisStatus();
-        int progress = active != null ? active.getProgress() : entity.getProgress();
-        long lastSeq = active != null ? Math.max(active.getLastSeq(), entity.getLastSeq()) : entity.getLastSeq();
-        String mediaUrl = resolveMediaUrl(entity, active);
-        List<DetectionItem> detections = persistenceService.loadDetectionItems(entity.getSessionId());
-        return new SessionDetailResponse(
-                entity.getSessionId(),
-                status,
-                progress,
-                lastSeq,
-                mediaUrl,
-                detections);
-    }
-
-    private String resolveMediaUrl(NagagiSessionEntity entity, ActiveNagagiSession active) {
-        if (active != null) {
-            synchronized (active.stateLock) {
-                return hasReadableFile(active.mediaFile) ? buildMediaUrl(entity.getSessionId()) : null;
+    private void cleanupExpiredSessionsLocked() {
+        Instant now = Instant.now();
+        for (ActiveNagagiSession session : List.copyOf(sessions.values())) {
+            boolean expired;
+            synchronized (session.stateLock) {
+                if (session.workerRunning.get() || !session.isTerminal() || session.finishedInstant == null
+                        || session.activeSubscribers.get() > 0 || session.activeMediaReaders.get() > 0) {
+                    continue;
+                }
+                Duration ttl = STATUS_COMPLETED.equals(session.status) ? completedSessionTtl : finishedSessionTtl;
+                expired = Duration.between(session.finishedInstant, now).compareTo(ttl) >= 0;
+            }
+            if (expired) {
+                evictSessionLocked(session);
             }
         }
-        return hasReadableFile(entity.getMediaPath()) ? buildMediaUrl(entity.getSessionId()) : null;
+    }
+
+    private void evictOldestFinishedSessionsLocked(int count, String protectedSessionId) {
+        if (count <= 0) return;
+        List<ActiveNagagiSession> candidates = new ArrayList<>();
+        for (ActiveNagagiSession s : sessions.values()) {
+            if (s.sessionId.equals(protectedSessionId)) continue;
+            synchronized (s.stateLock) {
+                if (!s.workerRunning.get() && s.isTerminal()
+                        && s.activeSubscribers.get() == 0 && s.activeMediaReaders.get() == 0) {
+                    candidates.add(s);
+                }
+            }
+        }
+        candidates.sort(Comparator.comparing(s -> s.finishedInstant == null ? Instant.EPOCH : s.finishedInstant));
+        for (int i = 0; i < candidates.size() && i < count; i++) {
+            evictSessionLocked(candidates.get(i));
+        }
+    }
+
+    private void reclaimDiskSpaceLocked(long targetBytes, String protectedSessionId) {
+        List<ActiveNagagiSession> candidates = new ArrayList<>();
+        for (ActiveNagagiSession s : sessions.values()) {
+            if (s.sessionId.equals(protectedSessionId)) continue;
+            synchronized (s.stateLock) {
+                if (!s.workerRunning.get() && s.isTerminal()
+                        && s.activeSubscribers.get() == 0 && s.activeMediaReaders.get() == 0) {
+                    candidates.add(s);
+                }
+            }
+        }
+        candidates.sort(Comparator.comparing(s -> s.finishedInstant == null ? Instant.EPOCH : s.finishedInstant));
+        for (ActiveNagagiSession c : candidates) {
+            if (trackedDiskBytes.get() <= targetBytes) break;
+            evictSessionLocked(c);
+        }
+    }
+
+    private void evictSessionLocked(ActiveNagagiSession session) {
+        sessions.remove(session.sessionId, session);
+        latestByOwner.remove(new AdminBranchKey(session.adminId, session.branchId), session);
+        sessionIdByRequest.remove(session.ownerRequestKey, session.sessionId);
+        deleteSessionMedia(session);
+    }
+
+    private void deleteSessionMedia(ActiveNagagiSession session) {
+        Path media;
+        synchronized (session.stateLock) {
+            media = session.mediaFile;
+            session.mediaFile = null;
+        }
+        if (media != null) {
+            long freed = NagagiMediaStorageService.deleteAndMeasureFreedBytes(media);
+            if (freed > 0L) {
+                trackedDiskBytes.updateAndGet(cur -> Math.max(0L, cur - freed));
+            }
+        }
+    }
+
+    private String resolveMediaUrl(ActiveNagagiSession active) {
+        synchronized (active.stateLock) {
+            return hasReadableFile(active.mediaFile) ? buildMediaUrl(active.sessionId) : null;
+        }
     }
 
     private static String buildMediaUrl(String sessionId) {
         return BASE_PATH + "/sessions/" + sessionId + "/media";
     }
 
-    // --- Cleanup & Retention ---
-
-    private void cleanupExpiredResourcesSafe() {
-        try {
-            synchronized (capacityLock) {
-                cleanupExpiredMediaAndMemoryLocked();
-            }
-        } catch (Throwable ignored) {
-        }
-    }
-
-    private void cleanupExpiredMediaAndMemoryLocked() {
-        // 1) 보관 기간이 지난 업로드 영상 파일 정리 (완료 세션 결과·요금 스냅샷은 유지)
-        List<NagagiSessionEntity> expiredMedia = persistenceService.findSessionsWithExpiredMedia();
-        if (expiredMedia != null) {
-            for (NagagiSessionEntity entity : expiredMedia) {
-                ActiveNagagiSession active = activeSessions.get(entity.getSessionId());
-                if (active != null && (active.workerRunning.get() || active.activeMediaReaders.get() > 0)) {
-                    continue;
-                }
-                deleteMediaFileOnly(entity, active);
-            }
-        }
-
-        // 2) 전체 세션 보관 기간 만료 시 EXPIRED로 상태 전환 (요금 스냅샷/주차 기록은 보존)
-        LocalDateTime sessionCutoff = persistenceService.nowSeoul().minus(sessionRetention);
-        List<NagagiSessionEntity> expiredSessions = persistenceService.findSessionsEligibleForExpiration(sessionCutoff);
-        if (expiredSessions != null) {
-            for (NagagiSessionEntity entity : expiredSessions) {
-                ActiveNagagiSession active = activeSessions.get(entity.getSessionId());
-                if (active != null && (active.workerRunning.get()
-                        || active.activeSubscribers.get() > 0
-                        || active.activeMediaReaders.get() > 0)) {
-                    continue;
-                }
-                if (entity.getMediaPath() != null) {
-                    long freed = NagagiMediaStorageService.deleteAndMeasureFreedBytes(Path.of(entity.getMediaPath()));
-                    if (freed > 0L) {
-                        trackedDiskBytes.updateAndGet(cur -> Math.max(0L, cur - freed));
-                    }
-                }
-                if (active != null) {
-                    activeSessions.remove(entity.getSessionId(), active);
-                }
-                persistenceService.markSessionExpired(entity.getSessionId());
-            }
-        }
-
-        // 3) 오래된 종료 세션의 메모리 캐시만 제거 (DB 조회는 계속 가능)
-        Instant now = Instant.now();
-        for (ActiveNagagiSession session : List.copyOf(activeSessions.values())) {
-            boolean evictable;
-            synchronized (session.stateLock) {
-                evictable = !session.workerRunning.get()
-                        && session.isTerminal()
-                        && session.finishedInstant != null
-                        && Duration.between(session.finishedInstant, now).compareTo(inMemorySessionTtl) >= 0
-                        && session.activeSubscribers.get() == 0
-                        && session.activeMediaReaders.get() == 0;
-            }
-            if (evictable) {
-                activeSessions.remove(session.sessionId, session);
-            }
-        }
-    }
-
-    private void evictOldestFinishedMemorySessionsLocked(int count, String protectedSessionId) {
-        if (count <= 0) {
-            return;
-        }
-        List<ActiveNagagiSession> candidates = new ArrayList<>();
-        for (ActiveNagagiSession s : activeSessions.values()) {
-            if (s.sessionId.equals(protectedSessionId)) {
-                continue;
-            }
-            synchronized (s.stateLock) {
-                if (!s.workerRunning.get()
-                        && s.isTerminal()
-                        && s.activeSubscribers.get() == 0
-                        && s.activeMediaReaders.get() == 0) {
-                    candidates.add(s);
-                }
-            }
-        }
-        candidates.sort(Comparator.comparing(s -> s.finishedInstant == null ? Instant.EPOCH : s.finishedInstant));
-        int evicted = 0;
-        for (ActiveNagagiSession c : candidates) {
-            if (evicted >= count) {
-                break;
-            }
-            activeSessions.remove(c.sessionId, c);
-            evicted++;
-        }
-    }
-
-    private void reclaimMediaDiskSpaceLocked(long targetBytes, String protectedSessionId) {
-        List<NagagiSessionEntity> candidates = persistenceService.findFinishedSessionsWithMediaOldestFirst();
-        if (candidates == null) {
-            return;
-        }
-        for (NagagiSessionEntity entity : candidates) {
-            if (trackedDiskBytes.get() <= targetBytes) {
-                break;
-            }
-            if (entity.getSessionId().equals(protectedSessionId)) {
-                continue;
-            }
-            ActiveNagagiSession active = activeSessions.get(entity.getSessionId());
-            if (active != null && (active.workerRunning.get() || active.activeMediaReaders.get() > 0)) {
-                continue;
-            }
-            deleteMediaFileOnly(entity, active);
-        }
-    }
-
-    private void deleteMediaFileOnly(NagagiSessionEntity entity, ActiveNagagiSession active) {
-        if (entity.getMediaPath() != null) {
-            long freed = NagagiMediaStorageService.deleteAndMeasureFreedBytes(Path.of(entity.getMediaPath()));
-            if (freed > 0L) {
-                trackedDiskBytes.updateAndGet(cur -> Math.max(0L, cur - freed));
-            }
-        }
-        if (active != null) {
-            synchronized (active.stateLock) {
-                active.mediaFile = null;
-            }
-        }
-        persistenceService.clearMediaPath(entity.getSessionId());
-    }
-
     private boolean tryAcquireActiveSlot() {
         while (true) {
             int current = activeSessionCount.get();
-            if (current >= maxActiveSessions) {
-                return false;
-            }
-            if (activeSessionCount.compareAndSet(current, current + 1)) {
-                return true;
-            }
+            if (current >= maxActiveSessions) return false;
+            if (activeSessionCount.compareAndSet(current, current + 1)) return true;
         }
     }
 
@@ -1132,86 +845,45 @@ public class NagagiSessionService {
         }
     }
 
-    // --- Parsing Helpers ---
-
     private static int parseProgress(JsonNode data) {
-        if (data == null) {
-            return 0;
-        }
+        if (data == null) return 0;
         JsonNode p = data.path("progress");
-        if (p.isMissingNode() || p.isNull()) {
-            p = data.path("percent");
-        }
+        if (p.isMissingNode() || p.isNull()) p = data.path("percent");
         if (p.isNumber() && Double.isFinite(p.asDouble())) {
             double v = p.asDouble();
-            if (v > 0.0 && v <= 1.0 && !p.isIntegralNumber()) {
-                return (int) Math.round(v * 100.0);
-            }
+            if (v > 0.0 && v <= 1.0 && !p.isIntegralNumber()) return (int) Math.round(v * 100.0);
             return (int) Math.max(0L, Math.min(100L, Math.round(v)));
         }
         return 0;
     }
 
     private static String extractOptionalText(JsonNode node, String field) {
-        if (node == null) {
-            return null;
-        }
+        if (node == null) return null;
         JsonNode value = node.path(field);
-        if (value.isMissingNode() || value.isNull()) {
-            return null;
-        }
+        if (value.isMissingNode() || value.isNull()) return null;
         String text = value.asString("").trim();
         return text.isEmpty() ? null : text;
     }
 
     private static Long parseOptionalNonNegativeLong(JsonNode node) {
-        if (node == null || node.isMissingNode() || node.isNull()) {
-            return null;
-        }
+        if (node == null || node.isMissingNode() || node.isNull()) return null;
         if (node.isIntegralNumber()) {
             long val = node.asLong();
             return val >= 0L ? val : null;
         }
         if (node.isNumber()) {
             double val = node.asDouble();
-            if (Double.isFinite(val) && val >= 0.0) {
-                return Math.round(val);
-            }
+            if (Double.isFinite(val) && val >= 0.0) return Math.round(val);
         }
         return null;
-    }
-
-    private static Double parseOptionalDouble(JsonNode node) {
-        if (node == null || node.isMissingNode() || node.isNull() || !node.isNumber()) {
-            return null;
-        }
-        double val = node.asDouble();
-        return Double.isFinite(val) ? val : null;
-    }
-
-    private static boolean hasReadableFile(String pathStr) {
-        return pathStr != null && !pathStr.isBlank() && hasReadableFile(Path.of(pathStr));
     }
 
     private static boolean hasReadableFile(Path path) {
         return path != null && Files.isRegularFile(path) && Files.isReadable(path);
     }
 
-    private static MediaType parseMediaType(String raw) {
-        if (raw == null || raw.isBlank()) {
-            return MediaType.parseMediaType("video/mp4");
-        }
-        try {
-            return MediaType.parseMediaType(raw);
-        } catch (IllegalArgumentException e) {
-            return MediaType.parseMediaType("video/mp4");
-        }
-    }
-
     private static String safeFilename(String original, String fallback) {
-        if (original == null || original.isBlank()) {
-            return fallback;
-        }
+        if (original == null || original.isBlank()) return fallback;
         String base = Path.of(original).getFileName().toString().replaceAll("[^a-zA-Z0-9._-]", "_");
         return base.isBlank() ? fallback : base;
     }
@@ -1225,10 +897,17 @@ public class NagagiSessionService {
         };
     }
 
+    private record AdminBranchKey(Long adminId, Long branchId) {
+    }
+
+    private record OwnerRequestKey(Long adminId, Long branchId, String requestId) {
+    }
+
     private static final class ActiveNagagiSession {
         final String sessionId;
         final Long adminId;
         final Long branchId;
+        final OwnerRequestKey ownerRequestKey;
         final String mediaFilename;
         final MediaType mediaType;
         final int maxEventsPerSession;
@@ -1245,12 +924,13 @@ public class NagagiSessionService {
         final List<StreamEventEnvelope> eventLog = new ArrayList<>();
         final Set<Long> seenPythonSeqs = new HashSet<>();
         final Set<String> seenDetectionIds = new HashSet<>();
+        final Map<String, DetectionRecord> detectionsById = new LinkedHashMap<>();
 
         volatile Future<?> workerFuture;
         StreamHandle activeStreamHandle;
         Path mediaFile;
 
-        String status = NagagiSessionEntity.STATUS_ACCEPTED;
+        String status = STATUS_ACCEPTED;
         int progress = 0;
         long lastProgressEmittedMs = 0L;
         String errorCode;
@@ -1264,6 +944,7 @@ public class NagagiSessionService {
                 String sessionId,
                 Long adminId,
                 Long branchId,
+                OwnerRequestKey ownerRequestKey,
                 Path mediaFile,
                 String mediaFilename,
                 MediaType mediaType,
@@ -1271,6 +952,7 @@ public class NagagiSessionService {
             this.sessionId = sessionId;
             this.adminId = adminId;
             this.branchId = branchId;
+            this.ownerRequestKey = ownerRequestKey;
             this.mediaFile = mediaFile;
             this.mediaFilename = mediaFilename;
             this.mediaType = mediaType;
@@ -1283,17 +965,8 @@ public class NagagiSessionService {
             }
         }
 
-        int getProgress() {
-            synchronized (stateLock) {
-                return progress;
-            }
-        }
-
         boolean isTerminal() {
-            return NagagiSessionEntity.STATUS_COMPLETED.equals(status)
-                    || NagagiSessionEntity.STATUS_FAILED.equals(status)
-                    || NagagiSessionEntity.STATUS_CANCELED.equals(status)
-                    || NagagiSessionEntity.STATUS_EXPIRED.equals(status);
+            return STATUS_COMPLETED.equals(status) || STATUS_FAILED.equals(status) || STATUS_CANCELED.equals(status);
         }
 
         long appendEvent(String type, Object data) {
@@ -1324,20 +997,14 @@ public class NagagiSessionService {
         boolean tryAcquireSubscriber(int maxSubscribers) {
             while (true) {
                 int current = activeSubscribers.get();
-                if (current >= maxSubscribers) {
-                    return false;
-                }
-                if (activeSubscribers.compareAndSet(current, current + 1)) {
-                    return true;
-                }
+                if (current >= maxSubscribers) return false;
+                if (activeSubscribers.compareAndSet(current, current + 1)) return true;
             }
         }
 
         boolean activateStreamHandle(StreamHandle handle) {
             synchronized (stateLock) {
-                if (canceled.get() || isTerminal()) {
-                    return false;
-                }
+                if (canceled.get() || isTerminal()) return false;
                 this.activeStreamHandle = handle;
                 return true;
             }
@@ -1345,9 +1012,7 @@ public class NagagiSessionService {
 
         void clearStreamHandle(StreamHandle handle) {
             synchronized (stateLock) {
-                if (this.activeStreamHandle == handle) {
-                    this.activeStreamHandle = null;
-                }
+                if (this.activeStreamHandle == handle) this.activeStreamHandle = null;
             }
         }
 
@@ -1357,9 +1022,7 @@ public class NagagiSessionService {
                 handle = this.activeStreamHandle;
                 this.activeStreamHandle = null;
             }
-            if (handle != null) {
-                handle.abort();
-            }
+            if (handle != null) handle.abort();
         }
     }
 }

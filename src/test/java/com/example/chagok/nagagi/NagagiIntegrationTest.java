@@ -84,19 +84,7 @@ import com.example.chagok.member.model.entity.MemberGrade;
 import com.example.chagok.member.model.entity.MemberStatus;
 import com.example.chagok.member.repository.MemberRepository;
 import com.example.chagok.nagagi.controller.NagagiController;
-import com.example.chagok.nagagi.entity.NagagiDetectionEntity;
-import com.example.chagok.nagagi.entity.NagagiExitIdempotencyEntity;
-import com.example.chagok.nagagi.entity.NagagiFeeSnapshotEntity;
-import com.example.chagok.nagagi.entity.NagagiPushDeliveryEntity;
-import com.example.chagok.nagagi.entity.NagagiPushRequestEntity;
-import com.example.chagok.nagagi.entity.NagagiSessionEntity;
-import com.example.chagok.nagagi.repository.NagagiDetectionRepository;
 import com.example.chagok.nagagi.repository.NagagiDomainQueryRepository;
-import com.example.chagok.nagagi.repository.NagagiExitIdempotencyRepository;
-import com.example.chagok.nagagi.repository.NagagiFeeSnapshotRepository;
-import com.example.chagok.nagagi.repository.NagagiPushDeliveryRepository;
-import com.example.chagok.nagagi.repository.NagagiPushRequestRepository;
-import com.example.chagok.nagagi.repository.NagagiSessionRepository;
 import com.example.chagok.nagagi.service.NagagiFeeCalculatorAdapter;
 import com.example.chagok.nagagi.service.NagagiMediaStorageService;
 import com.example.chagok.nagagi.service.NagagiPaymentIntegrationService;
@@ -106,7 +94,9 @@ import com.example.chagok.nagagi.service.NagagiPythonClient;
 import com.example.chagok.nagagi.service.NagagiSessionService;
 import com.example.chagok.notification.model.entity.PushInstallationEntity;
 import com.example.chagok.notification.model.entity.PushInstallationEntity.Platform;
+import com.example.chagok.notification.model.entity.PushSendLogEntity;
 import com.example.chagok.notification.repository.PushInstallationRepository;
+import com.example.chagok.notification.repository.PushSendLogRepository;
 import com.example.chagok.notification.service.FirebasePushSender;
 import com.example.chagok.notification.service.NotificationService;
 import com.example.chagok.parking_floor.model.entity.FloorEntity;
@@ -155,12 +145,7 @@ class NagagiIntegrationTest {
 
     // In-memory store backing mocked repositories
     private final AtomicReference<Instant> clockInstant = new AtomicReference<>();
-    private final Map<String, NagagiSessionEntity> sessionStore = new ConcurrentHashMap<>();
-    private final Map<Long, NagagiDetectionEntity> detectionStore = new ConcurrentHashMap<>();
-    private final Map<Long, NagagiFeeSnapshotEntity> snapshotStore = new ConcurrentHashMap<>();
-    private final Map<Long, NagagiPushRequestEntity> pushRequestStore = new ConcurrentHashMap<>();
-    private final Map<Long, NagagiPushDeliveryEntity> pushDeliveryStore = new ConcurrentHashMap<>();
-    private final List<NagagiExitIdempotencyEntity> exitIdemStore = new CopyOnWriteArrayList<>();
+    private final List<PushSendLogEntity> pushSendLogStore = new CopyOnWriteArrayList<>();
 
     private final Map<Long, ParkingRecordEntity> recordStore = new ConcurrentHashMap<>();
     private final Map<Long, VehicleEntity> vehicleStore = new ConcurrentHashMap<>();
@@ -169,6 +154,7 @@ class NagagiIntegrationTest {
     private final Map<Long, List<RegisterEntity>> registersByVehicle = new ConcurrentHashMap<>();
     private final Map<UUID, PushInstallationEntity> installationStore = new ConcurrentHashMap<>();
     private final Map<Long, Integer> paidAmountByRecord = new ConcurrentHashMap<>();
+    private final Map<Long, PaymentEntity> latestDonePaymentByRecord = new ConcurrentHashMap<>();
 
     private final AtomicLong idSeq = new AtomicLong(1000L);
 
@@ -267,12 +253,7 @@ class NagagiIntegrationTest {
     @BeforeEach
     void resetState() {
         clockInstant.set(LocalDateTime.of(2026, 12, 26, 12, 0, 0).atZone(SEOUL).toInstant());
-        sessionStore.clear();
-        detectionStore.clear();
-        snapshotStore.clear();
-        pushRequestStore.clear();
-        pushDeliveryStore.clear();
-        exitIdemStore.clear();
+        pushSendLogStore.clear();
         recordStore.clear();
         vehicleStore.clear();
         seatStore.clear();
@@ -280,6 +261,7 @@ class NagagiIntegrationTest {
         registersByVehicle.clear();
         installationStore.clear();
         paidAmountByRecord.clear();
+        latestDonePaymentByRecord.clear();
 
         reset(firebasePushSender);
         when(firebasePushSender.isEnabled()).thenReturn(true);
@@ -372,7 +354,7 @@ class NagagiIntegrationTest {
         ArgumentCaptor<Message> msgCaptor = ArgumentCaptor.forClass(Message.class);
         verify(firebasePushSender, times(2)).send(msgCaptor.capture());
 
-        // 5) 1시간 뒤 다른 세션에서 같은 차량 재스캔 -> 기존 스냅샷(12:00:00, 6000원) 재사용 + FCM 추가 발송 0회!
+        // 5) 1시간 뒤 다른 세션에서 같은 차량 재스캔 -> 실시간 요금(180분 - 60분 무료 = 12,000원) 계산 + FCM 추가 발송 0회!
         clockInstant.set(LocalDateTime.of(2026, 12, 26, 13, 0, 0).atZone(SEOUL).toInstant());
         pythonHandler = (exchange, sessionId) -> {
             exchange.getResponseHeaders().set("Content-Type", "application/x-ndjson;charset=UTF-8");
@@ -390,8 +372,8 @@ class NagagiIntegrationTest {
         String sessionId2 = jsonMapper.readTree(createResp2.body()).path("sessionId").asString();
         JsonNode detail2 = waitForSessionStatus(admin1Token, sessionId2, "COMPLETED");
         JsonNode det2 = detail2.path("detections").get(0);
-        assertThat(det2.path("recognizedAt").asString()).isEqualTo("2026-12-26T12:00:00");
-        assertThat(det2.path("totalFee").asInt()).isEqualTo(6000);
+        assertThat(det2.path("recognizedAt").asString()).isEqualTo("2026-12-26T13:00:00");
+        assertThat(det2.path("totalFee").asInt()).isEqualTo(12000);
         assertThat(det2.path("pushStatus").asString()).isEqualTo("ACCEPTED");
         // 여전히 총 2회(재스캔 추가 발송 없음)
         verify(firebasePushSender, times(2)).send(any(Message.class));
@@ -431,6 +413,7 @@ class NagagiIntegrationTest {
         assertThat(badRangeResp.statusCode()).isEqualTo(416);
 
         // 8) 미정산(UNPAID) EXITING 차량 관리자 최종 출차 성공 + 중복 클릭 멱등성 검증
+        // 입차 10:00 -> 출차 13:05 (185분 - 일반회원 60분 무료 = 125분 -> 13단위 = 13,000원)
         LocalDateTime adminExitTime = LocalDateTime.of(2026, 12, 26, 13, 5, 0);
         clockInstant.set(adminExitTime.atZone(SEOUL).toInstant());
         HttpResponse<String> exitResp1 = postAdminExit(admin1Token, sessionId1, "det-1", "exit-req-1");
@@ -438,9 +421,9 @@ class NagagiIntegrationTest {
         JsonNode exited1 = jsonMapper.readTree(exitResp1.body());
         assertThat(exited1.path("recordStatus").asString()).isEqualTo("EXITED");
         assertThat(exited1.path("exitTime").asString()).isEqualTo("2026-12-26T13:05:00");
-        assertThat(exited1.path("totalFee").asInt()).isEqualTo(6000);
+        assertThat(exited1.path("totalFee").asInt()).isEqualTo(13000);
         assertThat(exited1.path("paymentState").asString()).isEqualTo("UNPAID"); // 미정산을 PAID로 꾸미지 않음
-        assertThat(record.getFeeAmount()).isEqualTo(6000);
+        assertThat(record.getFeeAmount()).isEqualTo(13000);
         assertThat(record.getPaymentState()).isEqualTo(PaymentState.UNPAID);
 
         // 시간이 흐른 뒤 다른 requestId로 중복 출차 클릭해도 exitTime을 덮어쓰지 않고 멱등 반환
@@ -523,6 +506,7 @@ class NagagiIntegrationTest {
                 .paidUntil(LocalDateTime.of(2026, 12, 26, 12, 0, 0))
                 .status(PaymentStatus.READY).build();
         done.markDone("pk-race-1", approvedAt);
+        latestDonePaymentByRecord.put(320L, done);
         paymentIntegrationService.onPaymentConfirmed(done);
 
         // 직후 12:04:00에 관리자가 출차 버튼을 눌러도 멱등 반환되며 exitTime은 12:03:00 유지
@@ -768,12 +752,7 @@ class NagagiIntegrationTest {
 
     private void wireMockRepositories() {
         AdminRepository adminRepo = context.getBean(AdminRepository.class);
-        NagagiSessionRepository sessRepo = context.getBean(NagagiSessionRepository.class);
-        NagagiDetectionRepository detRepo = context.getBean(NagagiDetectionRepository.class);
-        NagagiFeeSnapshotRepository snapRepo = context.getBean(NagagiFeeSnapshotRepository.class);
-        NagagiPushRequestRepository pushReqRepo = context.getBean(NagagiPushRequestRepository.class);
-        NagagiPushDeliveryRepository pushDelRepo = context.getBean(NagagiPushDeliveryRepository.class);
-        NagagiExitIdempotencyRepository idemRepo = context.getBean(NagagiExitIdempotencyRepository.class);
+        PushSendLogRepository pushLogRepo = context.getBean(PushSendLogRepository.class);
         NagagiDomainQueryRepository domainRepo = context.getBean(NagagiDomainQueryRepository.class);
         VehicleRepository vehicleRepo = context.getBean(VehicleRepository.class);
         ParkingRecordRepository recordRepo = context.getBean(ParkingRecordRepository.class);
@@ -783,7 +762,7 @@ class NagagiIntegrationTest {
         FeePolicyRepository feePolicyRepo = context.getBean(FeePolicyRepository.class);
         PaymentRepository paymentRepo = context.getBean(PaymentRepository.class);
 
-        reset(adminRepo, sessRepo, detRepo, snapRepo, pushReqRepo, pushDelRepo, idemRepo,
+        reset(adminRepo, pushLogRepo,
                 domainRepo, vehicleRepo, recordRepo, seatRepo, memberRepo, installRepo, feePolicyRepo, paymentRepo);
 
         when(adminRepo.findById(10L)).thenReturn(Optional.of(admin1));
@@ -794,142 +773,26 @@ class NagagiIntegrationTest {
                 .dailyMax(30000).exitGraceMinutes(15).memberFreeMinutes(60).vipFreeMinutes(120).build();
         when(feePolicyRepo.findByBranch_BranchId(1L)).thenReturn(Optional.of(policy1));
 
-        when(sessRepo.saveAndFlush(any())).thenAnswer(inv -> {
-            NagagiSessionEntity e = inv.getArgument(0);
-            sessionStore.put(e.getSessionId(), e);
-            return e;
-        });
-        when(sessRepo.findById(anyString())).thenAnswer(inv -> Optional.ofNullable(sessionStore.get(inv.getArgument(0))));
-        when(sessRepo.findByAdminIdAndBranchIdAndRequestId(anyLong(), anyLong(), anyString())).thenAnswer(inv -> {
-            Long a = inv.getArgument(0);
-            Long b = inv.getArgument(1);
-            String r = inv.getArgument(2);
-            return sessionStore.values().stream()
-                    .filter(s -> s.getAdminId().equals(a) && s.getBranchId().equals(b) && s.getRequestId().equals(r))
-                    .findFirst();
-        });
-        when(sessRepo.findFirstByAdminIdAndBranchIdOrderByCreatedAtDesc(anyLong(), anyLong())).thenAnswer(inv -> {
-            Long a = inv.getArgument(0);
-            Long b = inv.getArgument(1);
-            return sessionStore.values().stream()
-                    .filter(s -> s.getAdminId().equals(a) && s.getBranchId().equals(b))
-                    .max((x, y) -> x.getCreatedAt().compareTo(y.getCreatedAt()));
-        });
-        when(sessRepo.findByAnalysisStatusIn(any())).thenReturn(List.of());
-        when(sessRepo.findSessionsWithExpiredMedia(any())).thenReturn(List.of());
-        when(sessRepo.findFinishedSessionsWithMediaOldestFirst()).thenReturn(List.of());
-        when(sessRepo.findSessionsEligibleForExpiration(any())).thenReturn(List.of());
-
-        when(detRepo.saveAndFlush(any())).thenAnswer(inv -> {
-            NagagiDetectionEntity e = inv.getArgument(0);
-            if (e.getId() == null) {
-                ReflectionTestUtils.setField(e, "id", idSeq.incrementAndGet());
+        when(pushLogRepo.saveAndFlush(any())).thenAnswer(inv -> {
+            PushSendLogEntity e = inv.getArgument(0);
+            if (e.getLogId() == null) {
+                ReflectionTestUtils.setField(e, "logId", idSeq.incrementAndGet());
             }
-            detectionStore.put(e.getId(), e);
+            pushSendLogStore.add(e);
             return e;
         });
-        when(detRepo.findAllBySessionIdOrderByIdAsc(anyString())).thenAnswer(inv -> {
-            String sid = inv.getArgument(0);
-            return detectionStore.values().stream()
-                    .filter(d -> d.getSessionId().equals(sid))
-                    .sorted((a, b) -> Long.compare(a.getId(), b.getId()))
+        when(pushLogRepo.existsByRecordIdAndMessageType(anyLong(), anyString())).thenAnswer(inv -> {
+            Long rid = inv.getArgument(0);
+            String type = inv.getArgument(1);
+            return pushSendLogStore.stream().anyMatch(l -> rid.equals(l.getRecordId()) && type.equals(l.getMessageType()));
+        });
+        when(pushLogRepo.findAllByRecordIdAndMessageTypeOrderByLogIdAsc(anyLong(), anyString())).thenAnswer(inv -> {
+            Long rid = inv.getArgument(0);
+            String type = inv.getArgument(1);
+            return pushSendLogStore.stream()
+                    .filter(l -> rid.equals(l.getRecordId()) && type.equals(l.getMessageType()))
                     .toList();
         });
-        when(detRepo.findBySessionIdAndDetectionId(anyString(), anyString())).thenAnswer(inv -> {
-            String sid = inv.getArgument(0);
-            String did = inv.getArgument(1);
-            return detectionStore.values().stream()
-                    .filter(d -> d.getSessionId().equals(sid) && d.getDetectionId().equals(did))
-                    .findFirst();
-        });
-        when(detRepo.findBySessionIdAndSourceSeq(anyString(), anyLong())).thenAnswer(inv -> {
-            String sid = inv.getArgument(0);
-            long seq = inv.getArgument(1);
-            return detectionStore.values().stream()
-                    .filter(d -> d.getSessionId().equals(sid) && d.getSourceSeq() == seq)
-                    .findFirst();
-        });
-        when(detRepo.findAllByRecordId(anyLong())).thenAnswer(inv -> {
-            Long rid = inv.getArgument(0);
-            return detectionStore.values().stream().filter(d -> rid.equals(d.getRecordId())).toList();
-        });
-
-        when(snapRepo.saveAndFlush(any())).thenAnswer(inv -> {
-            NagagiFeeSnapshotEntity e = inv.getArgument(0);
-            if (e.getSnapshotId() == null) {
-                ReflectionTestUtils.setField(e, "snapshotId", idSeq.incrementAndGet());
-            }
-            snapshotStore.put(e.getSnapshotId(), e);
-            return e;
-        });
-        when(snapRepo.findById(anyLong())).thenAnswer(inv -> Optional.ofNullable(snapshotStore.get(inv.getArgument(0))));
-        when(snapRepo.findByRecordId(anyLong())).thenAnswer(inv -> {
-            Long rid = inv.getArgument(0);
-            return snapshotStore.values().stream().filter(s -> s.getRecordId().equals(rid)).findFirst();
-        });
-        when(snapRepo.findByRecordIdForUpdate(anyLong())).thenAnswer(inv -> {
-            Long rid = inv.getArgument(0);
-            return snapshotStore.values().stream().filter(s -> s.getRecordId().equals(rid)).findFirst();
-        });
-
-        when(pushReqRepo.saveAndFlush(any())).thenAnswer(inv -> {
-            NagagiPushRequestEntity e = inv.getArgument(0);
-            if (e.getPushRequestId() == null) {
-                ReflectionTestUtils.setField(e, "pushRequestId", idSeq.incrementAndGet());
-            }
-            pushRequestStore.put(e.getPushRequestId(), e);
-            return e;
-        });
-        when(pushReqRepo.findById(anyLong())).thenAnswer(inv -> Optional.ofNullable(pushRequestStore.get(inv.getArgument(0))));
-        when(pushReqRepo.findByRecordIdAndSnapshotId(anyLong(), anyLong())).thenAnswer(inv -> {
-            Long rid = inv.getArgument(0);
-            Long sid = inv.getArgument(1);
-            return pushRequestStore.values().stream()
-                    .filter(p -> p.getRecordId().equals(rid) && p.getSnapshotId().equals(sid))
-                    .findFirst();
-        });
-        when(pushReqRepo.findFirstByRecordIdOrderByPushRequestIdDesc(anyLong())).thenAnswer(inv -> {
-            Long rid = inv.getArgument(0);
-            return pushRequestStore.values().stream()
-                    .filter(p -> p.getRecordId().equals(rid))
-                    .max((a, b) -> Long.compare(a.getPushRequestId(), b.getPushRequestId()));
-        });
-        when(pushReqRepo.findByStatusIn(any())).thenReturn(List.of());
-
-        when(pushDelRepo.saveAndFlush(any())).thenAnswer(inv -> {
-            NagagiPushDeliveryEntity e = inv.getArgument(0);
-            if (e.getDeliveryId() == null) {
-                ReflectionTestUtils.setField(e, "deliveryId", idSeq.incrementAndGet());
-            }
-            pushDeliveryStore.put(e.getDeliveryId(), e);
-            return e;
-        });
-        when(pushDelRepo.findById(anyLong())).thenAnswer(inv -> Optional.ofNullable(pushDeliveryStore.get(inv.getArgument(0))));
-        when(pushDelRepo.findByIdForUpdate(anyLong())).thenAnswer(inv -> Optional.ofNullable(pushDeliveryStore.get(inv.getArgument(0))));
-        when(pushDelRepo.findAllByPushRequestIdOrderByDeliveryIdAsc(anyLong())).thenAnswer(inv -> {
-            Long pid = inv.getArgument(0);
-            return pushDeliveryStore.values().stream()
-                    .filter(d -> d.getPushRequestId().equals(pid))
-                    .sorted((a, b) -> Long.compare(a.getDeliveryId(), b.getDeliveryId()))
-                    .toList();
-        });
-
-        when(idemRepo.saveAndFlush(any())).thenAnswer(inv -> {
-            NagagiExitIdempotencyEntity e = inv.getArgument(0);
-            exitIdemStore.add(e);
-            return e;
-        });
-        when(idemRepo.findByAdminIdAndSessionIdAndDetectionIdAndRequestId(anyLong(), anyString(), anyString(), anyString()))
-                .thenAnswer(inv -> {
-                    Long a = inv.getArgument(0);
-                    String s = inv.getArgument(1);
-                    String d = inv.getArgument(2);
-                    String r = inv.getArgument(3);
-                    return exitIdemStore.stream()
-                            .filter(e -> e.getAdminId().equals(a) && e.getSessionId().equals(s)
-                                    && e.getDetectionId().equals(d) && e.getRequestId().equals(r))
-                            .findFirst();
-                });
 
         when(vehicleRepo.findByPlateIgnoreSpace(anyString())).thenAnswer(inv -> {
             String plate = inv.getArgument(0);
@@ -968,7 +831,7 @@ class NagagiIntegrationTest {
 
         when(paymentRepo.sumDoneAmount(anyLong())).thenAnswer(inv -> paidAmountByRecord.getOrDefault(inv.getArgument(0), 0));
         when(paymentRepo.findFirstByRecord_RecordIdAndStatusOrderByPaidUntilDesc(anyLong(), any()))
-                .thenReturn(Optional.empty());
+                .thenAnswer(inv -> Optional.ofNullable(latestDonePaymentByRecord.get(inv.getArgument(0))));
     }
 
     static class TestBeanHolder {
@@ -1047,33 +910,8 @@ class NagagiIntegrationTest {
         }
 
         @Bean
-        NagagiSessionRepository nagagiSessionRepository() {
-            return mock(NagagiSessionRepository.class);
-        }
-
-        @Bean
-        NagagiDetectionRepository nagagiDetectionRepository() {
-            return mock(NagagiDetectionRepository.class);
-        }
-
-        @Bean
-        NagagiFeeSnapshotRepository nagagiFeeSnapshotRepository() {
-            return mock(NagagiFeeSnapshotRepository.class);
-        }
-
-        @Bean
-        NagagiPushRequestRepository nagagiPushRequestRepository() {
-            return mock(NagagiPushRequestRepository.class);
-        }
-
-        @Bean
-        NagagiPushDeliveryRepository nagagiPushDeliveryRepository() {
-            return mock(NagagiPushDeliveryRepository.class);
-        }
-
-        @Bean
-        NagagiExitIdempotencyRepository nagagiExitIdempotencyRepository() {
-            return mock(NagagiExitIdempotencyRepository.class);
+        PushSendLogRepository pushSendLogRepository() {
+            return mock(PushSendLogRepository.class);
         }
 
         @Bean

@@ -103,7 +103,7 @@ public class WookPersistenceV2Service {
                         "구역 내 정규화 주차면 번호(" + canonical + ")가 중복되어 분석을 시작할 수 없습니다.");
             }
             seats.add(new ContextSeat(seat.getSeatId(), seat.getSeatNo(), canonical));
-            if (seat.isActive() && !seat.isRetired() && zone.isActive() && zone.getFloor().isActive()) {
+            if (seat.isActive() && zone.isActive() && zone.getFloor().isActive()) {
                 activeSeatIds.add(seat.getSeatId());
             }
         }
@@ -165,16 +165,6 @@ public class WookPersistenceV2Service {
                 .orElseThrow(() -> WookV2ApiException.savePreconditionFailed("구역을 찾을 수 없습니다."));
 
         WookZoneLayoutV2Entity current = zoneLayoutRepository.findById(zoneId).orElse(null);
-        long currentRevision = current == null ? 0L : current.getRevision();
-        if (currentRevision != expectedRevision) {
-            throw new WookV2ApiException(
-                    HttpStatus.CONFLICT,
-                    "LAYOUT_REVISION_CONFLICT",
-                    "구역 배치가 이미 변경되어 오래된 분석 결과로 덮어쓸 수 없습니다. (expectedRevision="
-                            + expectedRevision + ", currentRevision=" + currentRevision + ")");
-        }
-
-        long nextRevision = currentRevision + 1L;
         String seatsJson = writeJson(layout.seats());
         WookZoneLayoutV2Entity entity = current != null
                 ? current
@@ -183,14 +173,12 @@ public class WookPersistenceV2Service {
                         .referenceWidth(layout.referenceWidth())
                         .referenceHeight(layout.referenceHeight())
                         .seatsJson(seatsJson)
-                        .revision(nextRevision)
                         .build();
         entity.setReferenceWidth(layout.referenceWidth());
         entity.setReferenceHeight(layout.referenceHeight());
         entity.setSeatsJson(seatsJson);
-        entity.setRevision(nextRevision);
         zoneLayoutRepository.saveAndFlush(entity);
-        return nextRevision;
+        return expectedRevision + 1L;
     }
 
     /**
@@ -354,10 +342,9 @@ public class WookPersistenceV2Service {
         SeatEntity seat = seatRepository.findByIdForUpdate(cmd.seatId())
                 .or(() -> seatRepository.findById(cmd.seatId()))
                 .orElseThrow(() -> WookV2ApiException.savePreconditionFailed("DB에서 주차면을 찾을 수 없습니다."));
-        if (seat.isRetired()
-                || !seat.getZone().getZoneId().equals(cmd.zoneId())
+        if (!seat.getZone().getZoneId().equals(cmd.zoneId())
                 || !seat.getZone().getFloor().getBranch().getBranchId().equals(cmd.branchId())) {
-            throw WookV2ApiException.savePreconditionFailed("주차면이 요청 구역/지점에 속하지 않거나 배치 교체로 제외되었습니다.");
+            throw WookV2ApiException.savePreconditionFailed("주차면이 요청 구역/지점에 속하지 않습니다.");
         }
         if (cmd.expectedSeatNo() != null && !seat.getSeatNo().equals(cmd.expectedSeatNo())) {
             throw WookV2ApiException.savePreconditionFailed("주차면 ID와 주차면 번호가 일치하지 않습니다.");
@@ -843,10 +830,9 @@ public class WookPersistenceV2Service {
             Long branchId, Long zoneId, Long seatId, String expectedSeatNo) {
         SeatEntity seat = seatRepository.findByIdForUpdate(seatId)
                 .orElseThrow(() -> WookV2ApiException.savePreconditionFailed("DB에서 주차면을 찾을 수 없습니다."));
-        if (seat.isRetired()
-                || !seat.getZone().getZoneId().equals(zoneId)
+        if (!seat.getZone().getZoneId().equals(zoneId)
                 || !seat.getZone().getFloor().getBranch().getBranchId().equals(branchId)) {
-            throw WookV2ApiException.savePreconditionFailed("주차면이 요청 구역/지점에 속하지 않거나 배치 교체로 제외되었습니다.");
+            throw WookV2ApiException.savePreconditionFailed("주차면이 요청 구역/지점에 속하지 않습니다.");
         }
         if (expectedSeatNo != null && !seat.getSeatNo().equals(expectedSeatNo)) {
             throw WookV2ApiException.savePreconditionFailed("주차면 ID와 주차면 번호가 일치하지 않습니다.");
@@ -940,8 +926,8 @@ public class WookPersistenceV2Service {
                     Long seatId = cmd.seatIds().get(0);
                     SeatEntity seat = seatRepository.findById(seatId)
                             .orElseThrow(() -> new IllegalArgumentException("DB에서 주차면을 찾을 수 없습니다: " + seatId));
-                    if (seat.isRetired() || !seat.getZone().getZoneId().equals(cmd.zoneId())) {
-                        throw new IllegalArgumentException("주차면(" + seatId + ")이 요청 구역(" + cmd.zoneId() + ")에 속하지 않거나 배치 교체로 제외되었습니다.");
+                    if (!seat.getZone().getZoneId().equals(cmd.zoneId())) {
+                        throw new IllegalArgumentException("주차면(" + seatId + ")이 요청 구역(" + cmd.zoneId() + ")에 속하지 않습니다.");
                     }
                     record.setSeat(seat);
                 } else {
@@ -975,8 +961,8 @@ public class WookPersistenceV2Service {
     private SeatEntity loadAndValidatePersistSeat(Long seatId, Long zoneId) {
         SeatEntity seat = seatRepository.findByIdForUpdate(seatId)
                 .orElseThrow(() -> new IllegalArgumentException("DB에서 주차면을 찾을 수 없습니다: " + seatId));
-        if (seat.isRetired() || !seat.getZone().getZoneId().equals(zoneId)) {
-            throw new IllegalArgumentException("주차면(" + seatId + ")이 요청 구역(" + zoneId + ")에 속하지 않거나 배치 교체로 제외되었습니다.");
+        if (!seat.getZone().getZoneId().equals(zoneId)) {
+            throw new IllegalArgumentException("주차면(" + seatId + ")이 요청 구역(" + zoneId + ")에 속하지 않습니다.");
         }
         if (!seat.isActive() || !seat.getZone().isActive() || !seat.getZone().getFloor().isActive()) {
             throw new IllegalArgumentException("비활성화된 주차면에는 주차할 수 없습니다: " + seat.getSeatNo());
@@ -1053,7 +1039,6 @@ public class WookPersistenceV2Service {
         if (entity == null) {
             return new StoredLayoutSnapshot(0L, null);
         }
-        long revision = entity.getRevision();
         try {
             JsonNode seatsNode = jsonMapper.readTree(entity.getSeatsJson());
             Map<String, Object> envelope = Map.of(
@@ -1061,9 +1046,9 @@ public class WookPersistenceV2Service {
                     "reference_width", entity.getReferenceWidth(),
                     "reference_height", entity.getReferenceHeight(),
                     "seats", seatsNode);
-            return new StoredLayoutSnapshot(revision, validateLayoutNode(zoneId, zoneSeatsById, jsonMapper.valueToTree(envelope)));
+            return new StoredLayoutSnapshot(1L, validateLayoutNode(zoneId, zoneSeatsById, jsonMapper.valueToTree(envelope)));
         } catch (RuntimeException invalidOrStale) {
-            return new StoredLayoutSnapshot(revision, null);
+            return new StoredLayoutSnapshot(1L, null);
         }
     }
 

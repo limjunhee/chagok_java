@@ -1,7 +1,6 @@
 package com.example.chagok.nagagi;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mock;
@@ -22,9 +21,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.context.ApplicationEventPublisher;
-import org.springframework.http.HttpStatus;
 import org.springframework.test.util.ReflectionTestUtils;
-import org.springframework.web.server.ResponseStatusException;
 
 import com.example.chagok.Parking_record.model.entity.ParkingRecordEntity;
 import com.example.chagok.Parking_record.model.entity.PaymentState;
@@ -35,9 +32,7 @@ import com.example.chagok.branch.model.entity.BranchStatus;
 import com.example.chagok.member.model.entity.MemberEntity;
 import com.example.chagok.member.model.entity.MemberGrade;
 import com.example.chagok.member.model.entity.MemberStatus;
-import com.example.chagok.nagagi.entity.NagagiFeeSnapshotEntity;
 import com.example.chagok.nagagi.repository.NagagiDomainQueryRepository;
-import com.example.chagok.nagagi.repository.NagagiFeeSnapshotRepository;
 import com.example.chagok.nagagi.service.NagagiFeeCalculatorAdapter;
 import com.example.chagok.nagagi.service.NagagiPaymentIntegrationService;
 import com.example.chagok.nagagi.service.NagagiPaymentIntegrationService.AutoExitOutcome;
@@ -66,7 +61,6 @@ class NagagiPaymentAndRulesTest {
 
     private static final ZoneId SEOUL = ZoneId.of("Asia/Seoul");
 
-    private NagagiFeeSnapshotRepository snapshotRepository;
     private NagagiDomainQueryRepository domainQueryRepository;
     private FeePolicyRepository feePolicyRepository;
     private PaymentRepository paymentRepository;
@@ -87,7 +81,6 @@ class NagagiPaymentAndRulesTest {
     @SuppressWarnings("unchecked")
     @BeforeEach
     void setUp() {
-        snapshotRepository = mock(NagagiFeeSnapshotRepository.class);
         domainQueryRepository = mock(NagagiDomainQueryRepository.class);
         feePolicyRepository = mock(FeePolicyRepository.class);
         paymentRepository = mock(PaymentRepository.class);
@@ -121,7 +114,6 @@ class NagagiPaymentAndRulesTest {
 
         feeAdapter = new NagagiFeeCalculatorAdapter(new FeeCalculator(), feePolicyRepository, paymentRepository);
         integrationService = new NagagiPaymentIntegrationService(
-                snapshotRepository,
                 domainQueryRepository,
                 feeAdapter,
                 paymentRepository,
@@ -229,80 +221,30 @@ class NagagiPaymentAndRulesTest {
     }
 
     @Test
-    void appQuoteAndPaymentReadyUseFixedScanSnapshotEvenAfterTimeElapsesAndDetectStaleReadyOrder() {
+    void appQuoteUsesRealTimeFeeCalculationAndReflectsElapsedTimeAndPartialPayments() {
         VehicleEntity vehicle = newVehicle(2L, "34나5678", null);
         MemberEntity member = newMember(20L, MemberGrade.NORMAL);
         LocalDateTime entry = LocalDateTime.of(2026, 12, 26, 10, 0, 0);
-        LocalDateTime recognizedAt = LocalDateTime.of(2026, 12, 26, 11, 40, 0); // 100분 - 60분 무료 = 4,000원
+        LocalDateTime at1140 = LocalDateTime.of(2026, 12, 26, 11, 40, 0); // 100분 - 60분 무료 = 4,000원
         ParkingRecordEntity record = newRecord(502L, vehicle, null, entry, RecordStatus.EXITING);
 
-        NagagiFeeSnapshotEntity snapshot = NagagiFeeSnapshotEntity.builder()
-                .snapshotId(1L)
-                .recordId(502L)
-                .branchId(1L)
-                .vehicleId(2L)
-                .memberId(20L)
-                .plateNumber("34나5678")
-                .recognizedAt(recognizedAt)
-                .entryTime(entry)
-                .calculatedAt(recognizedAt)
-                .parkedMinutes(100L)
-                .freeMinutes(60L)
-                .chargedMinutes(40L)
-                .totalFee(4000)
-                .initialPaidAmount(0)
-                .initialAmountDue(4000)
-                .firstSessionId("sess-1")
-                .firstDetectionId("det-1")
-                .createdAt(recognizedAt)
-                .updatedAt(recognizedAt)
-                .build();
-
-        when(snapshotRepository.findByRecordId(502L)).thenReturn(Optional.of(snapshot));
         when(paymentRepository.sumDoneAmount(502L)).thenReturn(0);
 
-        // 2시간이 지난 뒤 앱에서 요금 조회/결제 준비를 호출해도 스캔 스냅샷 금액(4,000원)과 기준 시각이 유지됨
-        LocalDateTime twoHoursLater = recognizedAt.plusHours(2);
-        FeeDto appFee = integrationService.quoteForApp(record, member, twoHoursLater);
-        assertThat(appFee.getAmount()).isEqualTo(4000);
-        assertThat(appFee.getCalculatedAt()).isEqualTo(recognizedAt);
-        assertThat(appFee.getPaymentState()).isEqualTo(PaymentState.UNPAID);
+        FeeDto feeNow = integrationService.quoteForApp(record, member, at1140);
+        assertThat(feeNow.getAmount()).isEqualTo(4000);
+        assertThat(feeNow.getCalculatedAt()).isEqualTo(at1140);
+        assertThat(feeNow.getPaymentState()).isEqualTo(PaymentState.UNPAID);
 
-        // 스캔 전에 발급된 오래된 READY 주문(금액 2,000원)은 금액을 임의 수정하지 않고 409 충돌로 재조회/재준비 요구
-        PaymentEntity staleReady = PaymentEntity.builder()
-                .orderId("CHAGOK-STALE")
-                .orderName("차곡 주차요금 34나5678")
-                .record(record)
-                .member(member)
-                .amount(2000)
-                .paidUntil(entry.plusMinutes(80))
-                .status(PaymentStatus.READY)
-                .build();
-        assertThatThrownBy(() -> integrationService.validateReadyOrderAgainstSnapshot(staleReady))
-                .isInstanceOf(ResponseStatusException.class)
-                .extracting(e -> ((ResponseStatusException) e).getStatusCode())
-                .isEqualTo(HttpStatus.CONFLICT);
-        assertThat(staleReady.getAmount()).isEqualTo(2000); // 기존 READY 금액 미변경
+        // 시간이 경과하면 실시간 기준 시각(twoHoursLater)으로 재계산됨
+        LocalDateTime twoHoursLater = at1140.plusHours(2); // 220분 - 60분 무료 = 16,000원
+        FeeDto laterFee = integrationService.quoteForApp(record, member, twoHoursLater);
+        assertThat(laterFee.getCalculatedAt()).isEqualTo(twoHoursLater);
+        assertThat(laterFee.getAmount()).isEqualTo(16000);
 
-        // 스냅샷 금액(4,000원)과 일치하는 READY 주문은 통과
-        PaymentEntity matchingReady = PaymentEntity.builder()
-                .orderId("CHAGOK-OK")
-                .orderName("차곡 주차요금 34나5678")
-                .record(record)
-                .member(member)
-                .amount(4000)
-                .paidUntil(recognizedAt)
-                .status(PaymentStatus.READY)
-                .build();
-        integrationService.validateReadyOrderAgainstSnapshot(matchingReady);
-
-        // 스냅샷이 없는 차량은 기존대로 현재 시각(twoHoursLater) 기준으로 계산
-        ParkingRecordEntity unscanned = newRecord(503L, vehicle, null, entry, RecordStatus.PARKED);
-        when(snapshotRepository.findByRecordId(503L)).thenReturn(Optional.empty());
-        when(paymentRepository.sumDoneAmount(503L)).thenReturn(0);
-        FeeDto unscannedFee = integrationService.quoteForApp(unscanned, member, twoHoursLater);
-        assertThat(unscannedFee.getCalculatedAt()).isEqualTo(twoHoursLater);
-        assertThat(unscannedFee.getAmount()).isGreaterThan(4000);
+        // 기결제 4,000원이 있으면 차감된 금액만 반환
+        when(paymentRepository.sumDoneAmount(502L)).thenReturn(4000);
+        FeeDto afterPartial = integrationService.quoteForApp(record, member, twoHoursLater);
+        assertThat(afterPartial.getAmount()).isEqualTo(12000);
     }
 
     @Test
@@ -438,7 +380,6 @@ class NagagiPaymentAndRulesTest {
         if (seat != null) {
             when(seatRepository.findByIdForUpdate(seat.getSeatId())).thenReturn(Optional.of(seat));
         }
-        when(snapshotRepository.findByRecordId(record.getRecordId())).thenReturn(Optional.empty());
         when(paymentRepository.sumDoneAmount(record.getRecordId())).thenReturn(totalPaid);
         when(domainQueryRepository.findApprovedRegistersByVehicleId(vehicle.getVehicleId()))
                 .thenReturn(List.of(new RegisterEntity(member, vehicle)));

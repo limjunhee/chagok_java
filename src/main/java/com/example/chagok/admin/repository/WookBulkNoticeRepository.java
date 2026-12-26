@@ -1,7 +1,6 @@
 package com.example.chagok.admin.repository;
 
 import java.util.List;
-import java.util.Optional;
 
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
@@ -9,58 +8,12 @@ import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
-import com.example.chagok.admin.model.entity.WookNoticeSendJobEntity;
 import com.example.chagok.member.model.entity.MemberEntity;
 import com.example.chagok.member.model.entity.MemberStatus;
 import com.example.chagok.notification.model.entity.PushInstallationEntity;
 import com.example.chagok.notification.model.entity.PushInstallationEntity.Platform;
 
-public interface WookBulkNoticeRepository extends JpaRepository<WookNoticeSendJobEntity, String> {
-
-    Optional<WookNoticeSendJobEntity> findByAdminIdAndRequestId(Long adminId, String requestId);
-
-    List<WookNoticeSendJobEntity> findByStateInOrderByCreatedAtAsc(List<String> states);
-
-    @Query("""
-            select m
-            from MemberEntity m
-            where m.status <> :excludedStatus
-            order by m.memberId asc
-            """)
-    Page<MemberEntity> findSelectableMembersPage(
-            @Param("excludedStatus") MemberStatus excludedStatus,
-            Pageable pageable);
-
-    @Query("""
-            select m
-            from MemberEntity m
-            where m.status <> :excludedStatus
-              and (lower(m.loginId) like :pattern or lower(m.name) like :pattern)
-            order by m.memberId asc
-            """)
-    Page<MemberEntity> searchSelectableMembersPage(
-            @Param("excludedStatus") MemberStatus excludedStatus,
-            @Param("pattern") String pattern,
-            Pageable pageable);
-
-    @Query("""
-            select m
-            from MemberEntity m
-            where m.status <> :excludedStatus
-            order by m.memberId asc
-            """)
-    List<MemberEntity> findAllSelectableMembers(@Param("excludedStatus") MemberStatus excludedStatus);
-
-    @Query("""
-            select m
-            from MemberEntity m
-            where m.status <> :excludedStatus
-              and (lower(m.loginId) like :pattern or lower(m.name) like :pattern)
-            order by m.memberId asc
-            """)
-    List<MemberEntity> searchAllSelectableMembers(
-            @Param("excludedStatus") MemberStatus excludedStatus,
-            @Param("pattern") String pattern);
+public interface WookBulkNoticeRepository extends JpaRepository<MemberEntity, Long> {
 
     @Query(value = """
             select m

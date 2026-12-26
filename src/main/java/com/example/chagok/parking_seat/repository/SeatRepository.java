@@ -14,10 +14,10 @@ import java.util.Optional;
 
 public interface SeatRepository extends JpaRepository<SeatEntity, Long> {
 
-    @Query("select s from SeatEntity s where s.zone.zoneId = :zoneId and s.retiredAt is null")
+    @Query("select s from SeatEntity s where s.zone.zoneId = :zoneId")
     List<SeatEntity> findAllByZone_ZoneId(@Param("zoneId") Long zoneId);
 
-    @Query("select s from SeatEntity s where s.zone.floor.floorId = :floorId and s.retiredAt is null")
+    @Query("select s from SeatEntity s where s.zone.floor.floorId = :floorId")
     List<SeatEntity> findAllByZone_Floor_FloorId(@Param("floorId") Long floorId);
 
     @Query("""
@@ -25,7 +25,6 @@ public interface SeatRepository extends JpaRepository<SeatEntity, Long> {
             from SeatEntity s
             where s.zone.zoneId = :zoneId
               and s.seatNo = :seatNo
-              and s.retiredAt is null
             """)
     boolean existsByZone_ZoneIdAndSeatNo(@Param("zoneId") Long zoneId, @Param("seatNo") String seatNo);
 

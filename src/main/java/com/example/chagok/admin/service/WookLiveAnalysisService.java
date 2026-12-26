@@ -53,7 +53,6 @@ import org.springframework.web.multipart.MultipartFile;
 import com.example.chagok.Parking_record.model.dto.ParkingRecordDto;
 import com.example.chagok.admin.model.dto.WookAnalysisVideoExportDtos.ExportAcceptedResponse;
 import com.example.chagok.admin.model.dto.WookAnalysisVideoExportDtos.ExportStatusResponse;
-import com.example.chagok.admin.model.entity.WookAnalysisVideoExportEntity;
 import com.example.chagok.admin.service.WookAnalysisVideoExportService.ExportSourceRequest;
 import com.example.chagok.admin.model.dto.WookLiveAnalysisDtos.ConfidenceSnapshot;
 import com.example.chagok.admin.model.dto.WookLiveAnalysisDtos.ErrorEventData;
@@ -442,7 +441,7 @@ public class WookLiveAnalysisService {
         };
 
         return exportService.createOrReuseExport(new ExportSourceRequest(
-                WookAnalysisVideoExportEntity.TYPE_ENTRY,
+                WookAnalysisVideoExportService.TYPE_ENTRY,
                 session.sessionId,
                 session.ownerAdminId,
                 session.branchId,
@@ -457,7 +456,7 @@ public class WookLiveAnalysisService {
         WookAnalysisVideoExportService exportService = requireExportService();
         AuthorizedAdminBranch owner = resolveExportOwner(loginUser, sessionId);
         return exportService.getExportStatus(
-                WookAnalysisVideoExportEntity.TYPE_ENTRY,
+                WookAnalysisVideoExportService.TYPE_ENTRY,
                 sessionId,
                 exportId,
                 BASE_PATH,
@@ -473,7 +472,7 @@ public class WookLiveAnalysisService {
         WookAnalysisVideoExportService exportService = requireExportService();
         AuthorizedAdminBranch owner = resolveExportOwner(loginUser, sessionId);
         exportService.downloadExport(
-                WookAnalysisVideoExportEntity.TYPE_ENTRY,
+                WookAnalysisVideoExportService.TYPE_ENTRY,
                 sessionId,
                 exportId,
                 owner.adminId(),
@@ -1745,7 +1744,7 @@ public class WookLiveAnalysisService {
         releaseSessionStorageAndCleanup(session, true);
         WookAnalysisVideoExportService exportService = exportServiceProvider.getIfAvailable();
         if (exportService != null) {
-            exportService.expireSessionExports(WookAnalysisVideoExportEntity.TYPE_ENTRY, session.sessionId);
+            exportService.expireSessionExports(WookAnalysisVideoExportService.TYPE_ENTRY, session.sessionId);
         }
         return true;
     }

@@ -303,7 +303,6 @@ class WookLiveAnalysisIntegrationTest {
                           }
                         ]
                         """)
-                .revision(1L)
                 .build());
 
         admin1A = AdminEntity.builder().adminId(ADMIN_1A_ID).branch(branch1)
@@ -869,7 +868,6 @@ class WookLiveAnalysisIntegrationTest {
                           }
                         ]
                         """)
-                .revision(1L)
                 .build());
         HttpResponse<String> mismatchLayout = postCreateSession(origin, ZONE_1_ID, admin1AToken);
         assertThat(mismatchLayout.statusCode()).isEqualTo(422);
@@ -894,7 +892,6 @@ class WookLiveAnalysisIntegrationTest {
                           }
                         ]
                         """)
-                .revision(1L)
                 .build());
         HttpResponse<String> invalidCoords = postCreateSession(origin, ZONE_1_ID, admin1AToken);
         assertThat(invalidCoords.statusCode()).isEqualTo(422);
@@ -1227,7 +1224,6 @@ class WookLiveAnalysisIntegrationTest {
                           {"seat_id":103,"seat_no":"A-03","canonical_no":"03","polygon":[[0.5,0.2],[0.6,0.2],[0.6,0.4],[0.5,0.4]]}
                         ]
                         """)
-                .revision(1L)
                 .build());
 
         pythonHandler = exchange -> {
@@ -1545,7 +1541,6 @@ class WookLiveAnalysisIntegrationTest {
                           }
                         ]
                         """)
-                .revision(1L)
                 .build();
     }
 

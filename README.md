@@ -359,6 +359,11 @@ sequenceDiagram
 PostgreSQL을 기반으로 회원·차량·주차장·입출차·결제 데이터를 관리하며,
 pgvector를 활용하여 AI 챗봇의 내부 규정 검색을 지원합니다.
 
+`resources/sql`의 `wook`은 주차 분석·관리, `nagagi`는 정산·최종 출차 기능의 접두사입니다.
+초기 스키마, 기능별 마이그레이션, 오류 보정, 특정 계정 검증 파일이 함께 있으므로
+[SQL 파일별 용도와 DB 적용 안내](src/main/resources/sql/README.md)를 확인합니다.
+현재 기본 설정에서는 SQL 자동 초기화가 꺼져 있으며, 9개 SQL을 전부 실행할 필요는 없습니다.
+
 
 
 <div align="center">

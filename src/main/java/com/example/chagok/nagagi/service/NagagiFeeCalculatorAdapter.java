@@ -8,7 +8,6 @@ import com.example.chagok.Parking_record.model.entity.ParkingRecordEntity;
 import com.example.chagok.Parking_record.model.entity.PaymentState;
 import com.example.chagok.branch.model.entity.BranchEntity;
 import com.example.chagok.member.model.entity.MemberEntity;
-import com.example.chagok.nagagi.entity.NagagiFeeSnapshotEntity;
 import com.example.chagok.payment.model.dto.FeeDto;
 import com.example.chagok.payment.model.entity.FeePolicyEntity;
 import com.example.chagok.payment.model.entity.PaymentEntity;
@@ -58,24 +57,6 @@ public class NagagiFeeCalculatorAdapter {
                 totalFee,
                 alreadyPaid,
                 amountDue);
-    }
-
-    public FeeDto buildFeeDtoFromSnapshot(NagagiFeeSnapshotEntity snapshot, int paidAmount) {
-        int safePaid = Math.max(0, paidAmount);
-        int due = Math.max(0, snapshot.getTotalFee() - safePaid);
-        PaymentState state = resolvePaymentState(due, safePaid);
-
-        return FeeDto.builder()
-                .recordId(snapshot.getRecordId())
-                .plateNumber(snapshot.getPlateNumber())
-                .entryTime(snapshot.getEntryTime())
-                .calculatedAt(snapshot.getCalculatedAt())
-                .parkedMinutes(snapshot.getParkedMinutes())
-                .freeMinutes(snapshot.getFreeMinutes())
-                .chargedMinutes(snapshot.getChargedMinutes())
-                .amount(due)
-                .paymentState(state)
-                .build();
     }
 
     public static PaymentState resolvePaymentState(int amountDue, int paidAmount) {

@@ -21,13 +21,13 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
 
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
-import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.multipart.MultipartFile;
 
 import com.example.chagok.Parking_record.model.entity.ParkingRecordEntity;
@@ -45,14 +45,8 @@ import com.example.chagok.admin.model.dto.WookParkingManagementDtos.SeatConflict
 import com.example.chagok.admin.model.dto.WookParkingManagementDtos.SeatMappingInput;
 import com.example.chagok.admin.model.dto.WookParkingManagementDtos.ZoneLayoutResponse;
 import com.example.chagok.admin.model.entity.AdminEntity;
-import com.example.chagok.admin.model.entity.WookParkingAuditEntity;
-import com.example.chagok.admin.model.entity.WookParkingIdempotencyEntity;
-import com.example.chagok.admin.model.entity.WookSeatPhotoAnalysisEntity;
 import com.example.chagok.admin.model.entity.WookZoneLayoutV2Entity;
-import com.example.chagok.admin.repository.WookParkingAuditRepository;
-import com.example.chagok.admin.repository.WookParkingIdempotencyRepository;
 import com.example.chagok.admin.repository.WookParkingManagementRepository;
-import com.example.chagok.admin.repository.WookSeatPhotoAnalysisRepository;
 import com.example.chagok.admin.repository.WookZoneLayoutV2Repository;
 import com.example.chagok.admin.service.WookSeatPhotoAnalysisClient.PythonPhotoAnalysisResult;
 import com.example.chagok.auth.service.AccessChecker;
@@ -67,14 +61,18 @@ import com.example.chagok.parking_zone.repository.ZoneRepository;
 import com.example.chagok.vehicle.model.entity.VehicleEntity;
 
 import tools.jackson.core.JacksonException;
-import tools.jackson.core.type.TypeReference;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
+/**
+ * 사진 기반 주차면 등록·수정 서비스 (단순화 구조).
+ * - 구역에 주차 중인 차량/미출차 기록/차량 연결이 0건일 때만 등록·수정 가능.
+ * - 사진 분석 미리보기는 서버 메모리에 보관하며 DB 테이블(wook_seat_photo_analysis 등)을 사용하지 않는다.
+ * - 구역이 비어 있으므로 기존 주차면을 삭제 후 신규 주차면을 생성하고 parking_zone_layout에 좌표를 저장한다.
+ */
 @Service
 public class WookSeatPhotoReplacementService {
 
-    private static final String SCOPE_REPLACE_LAYOUT = "REPLACE_LAYOUT";
     private static final Duration ANALYSIS_TTL = Duration.ofMinutes(30);
     private static final Set<String> ALLOWED_CONTENT_TYPES = Set.of(
             "image/jpeg", "image/jpg", "image/png", "image/webp");
@@ -85,29 +83,23 @@ public class WookSeatPhotoReplacementService {
     private final ZoneRepository zoneRepository;
     private final SeatRepository seatRepository;
     private final WookZoneLayoutV2Repository zoneLayoutRepository;
-    private final WookSeatPhotoAnalysisRepository analysisRepository;
     private final WookParkingManagementRepository managementRepository;
-    private final WookParkingIdempotencyRepository idempotencyRepository;
-    private final WookParkingAuditRepository auditRepository;
     private final WookSeatPhotoAnalysisClient analysisClient;
     private final NotificationService notificationService;
-    private final TransactionTemplate transactionTemplate;
     private final JsonMapper jsonMapper;
     private final Clock clock;
     private final long maxImageBytes;
+
+    private final ConcurrentHashMap<String, InMemoryPhotoAnalysis> analysesById = new ConcurrentHashMap<>();
 
     public WookSeatPhotoReplacementService(
             AccessChecker accessChecker,
             ZoneRepository zoneRepository,
             SeatRepository seatRepository,
             WookZoneLayoutV2Repository zoneLayoutRepository,
-            WookSeatPhotoAnalysisRepository analysisRepository,
             WookParkingManagementRepository managementRepository,
-            WookParkingIdempotencyRepository idempotencyRepository,
-            WookParkingAuditRepository auditRepository,
             WookSeatPhotoAnalysisClient analysisClient,
             NotificationService notificationService,
-            TransactionTemplate transactionTemplate,
             JsonMapper jsonMapper,
             Clock clock,
             @Value("${app.wook-seat-photo.max-bytes:20971520}") long maxImageBytes) {
@@ -115,13 +107,9 @@ public class WookSeatPhotoReplacementService {
         this.zoneRepository = zoneRepository;
         this.seatRepository = seatRepository;
         this.zoneLayoutRepository = zoneLayoutRepository;
-        this.analysisRepository = analysisRepository;
         this.managementRepository = managementRepository;
-        this.idempotencyRepository = idempotencyRepository;
-        this.auditRepository = auditRepository;
         this.analysisClient = analysisClient;
         this.notificationService = notificationService;
-        this.transactionTemplate = transactionTemplate;
         this.jsonMapper = jsonMapper;
         this.clock = clock;
         this.maxImageBytes = maxImageBytes;
@@ -131,345 +119,151 @@ public class WookSeatPhotoReplacementService {
     public ZoneLayoutResponse getZoneLayout(LoginUser loginUser, Long zoneId) {
         ZoneEntity zone = requireAuthorizedZone(loginUser, zoneId);
         WookZoneLayoutV2Entity layout = zoneLayoutRepository.findById(zoneId).orElse(null);
-        List<SeatEntity> seats = loadSortedActiveSeats(zoneId, zone.getZoneName());
+        List<SeatEntity> seats = loadSortedSeats(zoneId, zone.getZoneName());
         List<LayoutSeatItem> seatItems = buildLayoutSeatItems(seats, layout);
 
         return new ZoneLayoutResponse(
                 zone.getZoneId(),
                 zone.getFloor().getFloorId(),
-                layout == null ? 0L : layout.getRevision(),
+                layout == null ? 0L : 1L,
                 layout == null ? null : layout.getReferenceWidth(),
                 layout == null ? null : layout.getReferenceHeight(),
                 seatItems);
     }
 
-    /**
-     * 사진 분석 요청: DB 행 잠금을 잡은 채 Python 추론을 기다리지 않도록
-     * (1) 짧은 트랜잭션으로 analysisId 발급·최신 등록 → (2) 트랜잭션 밖 Python 호출 → (3) 짧은 트랜잭션으로 미리보기 저장
-     */
     public PhotoAnalysisResponse analyzeZonePhoto(
             LoginUser loginUser,
             Long zoneId,
             MultipartFile file,
             String rawRequestId,
             Long expectedRevision) {
-        if (expectedRevision == null || expectedRevision < 0) {
-            throw WookAdminApiException.badRequest("INVALID_EXPECTED_REVISION", "expectedRevision은 0 이상이어야 합니다.");
-        }
-        String requestId = parseUuid(rawRequestId, "requestId");
+        AdminEntity admin = accessChecker.findAdmin(loginUser);
+        ZoneEntity zone = requireAuthorizedZone(loginUser, zoneId);
+        parseUuid(rawRequestId, "requestId");
         ValidatedFile validatedFile = validateUploadedImage(file);
-        String requestHash = sha256(zoneId + "|" + expectedRevision + "|" + validatedFile.sha256());
 
-        // 1단계: 짧은 트랜잭션에서 권한·중복·revision 확인 후 analysisId 발급 및 최신 분석으로 등록
-        AnalysisRegistration reg = transactionTemplate.execute(status -> {
-            AdminEntity admin = accessChecker.findAdmin(loginUser);
-            ZoneEntity zone = requireAuthorizedZone(loginUser, zoneId);
+        String analysisId = UUID.randomUUID().toString();
+        PythonPhotoAnalysisResult pyResult = analysisClient.analyze(
+                validatedFile.bytes(),
+                validatedFile.filename(),
+                validatedFile.contentType(),
+                analysisId,
+                zoneId,
+                zone.getZoneName());
 
-            WookSeatPhotoAnalysisEntity existing = analysisRepository
-                    .findByAdminIdAndRequestId(admin.getAdminId(), requestId)
-                    .orElse(null);
-            if (existing != null) {
-                if (!existing.getRequestHash().equals(requestHash)) {
-                    throw WookAdminApiException.conflict(
-                            "REQUEST_ID_CONFLICT", "같은 requestId로 서로 다른 사진 분석 요청을 보낼 수 없습니다.");
-                }
-                if ("READY".equals(existing.getStatus()) && existing.getResponseJson() != null) {
-                    return AnalysisRegistration.replayed(
-                            readJson(existing.getResponseJson(), PhotoAnalysisResponse.class));
-                }
-                throw WookAdminApiException.conflict(
-                        "ANALYSIS_IN_PROGRESS_OR_FAILED", "이전 동일 requestId 분석이 완료되지 않았습니다.");
-            }
+        List<SeatEntity> currentSeats = loadSortedSeats(zoneId, zone.getZoneName());
+        List<SeatConflict> conflicts = collectSeatConflicts(currentSeats);
+        List<DiffEntry> added = pyResult.seats().stream()
+                .map(d -> new DiffEntry(d.detectedId(), null, d.seatNo()))
+                .toList();
+        List<DiffEntry> removed = currentSeats.stream()
+                .map(s -> new DiffEntry(null, s.getSeatId(), s.getSeatNo()))
+                .toList();
 
-            long currentRevision = zoneLayoutRepository.findById(zoneId)
-                    .map(WookZoneLayoutV2Entity::getRevision)
-                    .orElse(0L);
-            if (currentRevision != expectedRevision) {
-                throw WookAdminApiException.conflict(
-                        "LAYOUT_REVISION_CONFLICT",
-                        "구역 배치가 이미 변경되었습니다. 최신 배치를 다시 불러온 뒤 시도해 주세요.",
-                        Map.of("currentRevision", currentRevision, "expectedRevision", expectedRevision));
-            }
+        LocalDateTime expiresAt = nowSeoul().plus(ANALYSIS_TTL);
+        pruneExpiredAnalyses();
+        analysesById.put(analysisId, new InMemoryPhotoAnalysis(
+                analysisId,
+                zoneId,
+                zone.getFloor().getBranch().getBranchId(),
+                admin.getAdminId(),
+                pyResult.imageSize(),
+                pyResult.seats(),
+                expiresAt));
 
-            LocalDateTime now = nowSeoul();
-            String analysisId = UUID.randomUUID().toString();
-            analysisRepository.clearLatestForZone(zoneId, now);
-            analysisRepository.saveAndFlush(WookSeatPhotoAnalysisEntity.builder()
-                    .analysisId(analysisId)
-                    .zoneId(zoneId)
-                    .branchId(zone.getFloor().getBranch().getBranchId())
-                    .adminId(admin.getAdminId())
-                    .requestId(requestId)
-                    .requestHash(requestHash)
-                    .baseRevision(currentRevision)
-                    .latest(true)
-                    .status("PENDING")
-                    .expiresAt(now.plus(ANALYSIS_TTL))
-                    .createdAt(now)
-                    .updatedAt(now)
-                    .build());
-
-            return AnalysisRegistration.created(analysisId, zone.getZoneName(), currentRevision);
-        });
-
-        if (reg.replayedResponse() != null) {
-            return reg.replayedResponse();
-        }
-
-        // 2단계: DB 트랜잭션 밖에서 Python 분석 서버 호출
-        PythonPhotoAnalysisResult pyResult;
-        try {
-            pyResult = analysisClient.analyze(
-                    validatedFile.bytes(),
-                    validatedFile.filename(),
-                    validatedFile.contentType(),
-                    reg.analysisId(),
-                    zoneId,
-                    reg.zoneName());
-        } catch (RuntimeException failure) {
-            transactionTemplate.executeWithoutResult(status ->
-                    analysisRepository.findById(reg.analysisId()).ifPresent(entity -> {
-                        entity.setStatus("FAILED");
-                        entity.setUpdatedAt(nowSeoul());
-                        analysisRepository.saveAndFlush(entity);
-                    }));
-            throw failure;
-        }
-
-        // 3단계: 짧은 트랜잭션에서 최신 analysisId·revision 재확인, diff/충돌 미리보기 계산 및 보관
-        return transactionTemplate.execute(status -> {
-            WookSeatPhotoAnalysisEntity entity = analysisRepository.findById(reg.analysisId())
-                    .orElseThrow(() -> WookAdminApiException.notFound("ANALYSIS_NOT_FOUND", "분석 정보를 찾을 수 없습니다."));
-            long latestRevision = zoneLayoutRepository.findById(zoneId)
-                    .map(WookZoneLayoutV2Entity::getRevision)
-                    .orElse(0L);
-            boolean stillLatest = entity.isLatest() && latestRevision == entity.getBaseRevision();
-
-            List<SeatEntity> currentSeats = loadSortedActiveSeats(zoneId, reg.zoneName());
-            PreviewComputation preview = computePreview(reg.zoneName(), currentSeats, pyResult.seats());
-
-            PhotoAnalysisResponse response = new PhotoAnalysisResponse(
-                    entity.getAnalysisId(),
-                    zoneId,
-                    entity.getBaseRevision(),
-                    stillLatest,
-                    toSeoulOffset(entity.getExpiresAt()),
-                    pyResult.imageSize(),
-                    pyResult.seats(),
-                    preview.diff(),
-                    preview.conflicts(),
-                    preview.mappingRequiresReview());
-
-            entity.setStatus("READY");
-            entity.setImageWidth(pyResult.imageSize().width());
-            entity.setImageHeight(pyResult.imageSize().height());
-            entity.setResultJson(writeJson(new StoredAnalysisPayload(
-                    pyResult.imageSize(), pyResult.seats(), preview.mappingRequiresReview())));
-            entity.setResponseJson(writeJson(response));
-            entity.setUpdatedAt(nowSeoul());
-            analysisRepository.saveAndFlush(entity);
-
-            return response;
-        });
+        long baseRevision = expectedRevision != null && expectedRevision >= 0 ? expectedRevision : 0L;
+        return new PhotoAnalysisResponse(
+                analysisId,
+                zoneId,
+                baseRevision,
+                true,
+                toSeoulOffset(expiresAt),
+                pyResult.imageSize(),
+                pyResult.seats(),
+                new LayoutDiff(added, List.of(), removed),
+                conflicts,
+                !conflicts.isEmpty());
     }
 
+    /**
+     * 구역에 주차 중인 차량/미출차 기록이 0건일 때만 등록 또는 수정(기존 면 삭제 후 재생성)을 허용한다.
+     */
     @Transactional
     public ReplaceLayoutResponse replaceZoneLayout(
             LoginUser loginUser, Long zoneId, ReplaceLayoutRequest request) {
         AdminEntity admin = accessChecker.findAdmin(loginUser);
         if (request == null) {
-            throw WookAdminApiException.badRequest("INVALID_REQUEST", "배치 교체 요청 본문이 필요합니다.");
+            throw WookAdminApiException.badRequest("INVALID_REQUEST", "주차면 등록 요청 본문이 필요합니다.");
         }
-        String requestId = parseUuid(request.requestId(), "requestId");
+        parseUuid(request.requestId(), "requestId");
         String analysisId = parseUuid(request.analysisId(), "analysisId");
-        if (request.expectedRevision() == null || request.expectedRevision() < 0) {
-            throw WookAdminApiException.badRequest("INVALID_EXPECTED_REVISION", "expectedRevision은 0 이상이어야 합니다.");
-        }
-        if (request.mappings() == null) {
-            throw WookAdminApiException.badRequest("INVALID_MAPPINGS", "mappings 목록이 필요합니다.");
-        }
 
         ZoneEntity zone = managementRepository.findZoneByIdForUpdate(zoneId)
                 .orElseThrow(() -> WookAdminApiException.notFound("ZONE_NOT_FOUND", "구역을 찾을 수 없습니다."));
         Long branchId = zone.getFloor().getBranch().getBranchId();
         accessChecker.checkAdminBranch(loginUser, branchId);
 
-        String requestHash = sha256(zoneId + "|" + analysisId + "|" + request.expectedRevision()
-                + "|" + writeJson(request.mappings()));
-        WookParkingIdempotencyEntity existingIdem = idempotencyRepository
-                .findByAdminIdAndScopeAndRequestId(admin.getAdminId(), SCOPE_REPLACE_LAYOUT, requestId)
-                .orElse(null);
-        if (existingIdem != null) {
-            if (!existingIdem.getRequestHash().equals(requestHash)) {
-                throw WookAdminApiException.conflict(
-                        "REQUEST_ID_CONFLICT", "같은 requestId로 서로 다른 배치 교체 요청을 보낼 수 없습니다.");
-            }
-            return readJson(existingIdem.getResponseJson(), ReplaceLayoutResponse.class);
+        InMemoryPhotoAnalysis analysis = analysesById.get(analysisId);
+        if (analysis == null) {
+            throw WookAdminApiException.notFound("ANALYSIS_NOT_FOUND", "사진 분석 결과를 찾을 수 없습니다. 다시 분석해 주세요.");
         }
-
-        WookSeatPhotoAnalysisEntity analysis = analysisRepository.findById(analysisId)
-                .orElseThrow(() -> WookAdminApiException.notFound("ANALYSIS_NOT_FOUND", "분석 결과를 찾을 수 없습니다."));
-        if (!analysis.getAdminId().equals(admin.getAdminId())
-                || !analysis.getBranchId().equals(branchId)) {
+        if (!analysis.adminId.equals(admin.getAdminId()) || !analysis.branchId.equals(branchId)) {
             throw WookAdminApiException.forbidden("FORBIDDEN", "본인이 요청한 담당 지점의 분석 결과만 적용할 수 있습니다.");
         }
-        if (!analysis.getZoneId().equals(zoneId)) {
+        if (!analysis.zoneId.equals(zoneId)) {
             throw WookAdminApiException.badRequest("ANALYSIS_ZONE_MISMATCH", "분석 결과의 구역과 요청 구역이 다릅니다.");
         }
-        if (!"READY".equals(analysis.getStatus()) || analysis.getResultJson() == null) {
-            throw WookAdminApiException.conflict("ANALYSIS_NOT_READY", "적용 가능한 분석 결과가 아닙니다.");
-        }
-        LocalDateTime now = nowSeoul();
-        if (!analysis.getExpiresAt().isAfter(now)) {
+        if (!analysis.expiresAt.isAfter(nowSeoul())) {
+            analysesById.remove(analysisId);
             throw WookAdminApiException.conflict("ANALYSIS_EXPIRED", "분석 결과의 유효기간이 만료되었습니다. 다시 분석해 주세요.");
         }
-        if (!analysis.isLatest()) {
-            throw WookAdminApiException.conflict("STALE_ANALYSIS", "최신 사진 분석 결과가 아니므로 적용할 수 없습니다.");
-        }
 
-        WookZoneLayoutV2Entity currentLayout = zoneLayoutRepository.findById(zoneId).orElse(null);
-        long currentRevision = currentLayout == null ? 0L : currentLayout.getRevision();
-        if (currentRevision != request.expectedRevision() || currentRevision != analysis.getBaseRevision()) {
-            throw WookAdminApiException.conflict(
-                    "LAYOUT_REVISION_CONFLICT",
-                    "구역 배치가 변경되어 교체할 수 없습니다. 최신 배치로 다시 분석해 주세요.",
-                    Map.of("currentRevision", currentRevision,
-                            "expectedRevision", request.expectedRevision(),
-                            "analysisBaseRevision", analysis.getBaseRevision()));
-        }
-
-        StoredAnalysisPayload payload = readJson(analysis.getResultJson(), StoredAnalysisPayload.class);
-        Map<String, DetectedSeatItem> detectedById = new LinkedHashMap<>();
-        for (DetectedSeatItem d : payload.seats()) {
-            detectedById.put(d.detectedId(), d);
-        }
-
-        // 현재 구역의 비제외 주차면을 seat_id 오름차순으로 비관적 잠금
+        // 구역의 현재 주차면을 잠그고 차량/미출차 기록이 1건이라도 있으면 수정 차단
         List<SeatEntity> currentSeats = managementRepository.findActiveSeatsByZoneForUpdate(zoneId);
-        Map<Long, SeatEntity> currentById = new LinkedHashMap<>();
-        for (SeatEntity s : currentSeats) {
-            currentById.put(s.getSeatId(), s);
-        }
-
-        // mappings 검증: 모든 detectedId 커버, 중복 금지, 실제 해당 구역 면만 허용
-        Map<String, Long> mappingByDetectedId = new LinkedHashMap<>();
-        Set<Long> mappedExistingIds = new HashSet<>();
-        for (SeatMappingInput input : request.mappings()) {
-            if (input == null || input.detectedId() == null || input.detectedId().isBlank()) {
-                throw WookAdminApiException.badRequest("INVALID_MAPPINGS", "mappings에 유효하지 않은 detectedId가 있습니다.");
-            }
-            String did = input.detectedId().trim();
-            if (!detectedById.containsKey(did)) {
-                throw WookAdminApiException.badRequest("INVALID_MAPPINGS", "분석 결과에 없는 detectedId입니다: " + did);
-            }
-            if (mappingByDetectedId.containsKey(did)) {
-                throw WookAdminApiException.badRequest("DUPLICATE_MAPPING", "중복된 detectedId 매핑입니다: " + did);
-            }
-            Long existingId = input.existingSeatId();
-            if (existingId != null) {
-                if (!currentById.containsKey(existingId)) {
-                    throw WookAdminApiException.badRequest(
-                            "INVALID_EXISTING_SEAT", "해당 구역의 현재 주차면이 아닙니다: " + existingId);
-                }
-                if (!mappedExistingIds.add(existingId)) {
-                    throw WookAdminApiException.badRequest(
-                            "DUPLICATE_EXISTING_SEAT_MAPPING", "하나의 기존 주차면에 중복 매핑할 수 없습니다: " + existingId);
-                }
-            }
-            mappingByDetectedId.put(did, existingId);
-        }
-        if (mappingByDetectedId.size() != detectedById.size()) {
-            throw WookAdminApiException.badRequest(
-                    "INCOMPLETE_MAPPINGS", "모든 검출 주차면에 대한 mappings를 지정해야 합니다.");
-        }
-
-        // 제외 대상 면 식별 및 충돌 검사 (OCCUPIED, 미출차 기록, 차량의 현재 seat_id 연결 차단)
-        List<SeatEntity> toRetire = new ArrayList<>();
-        for (SeatEntity existing : currentSeats) {
-            if (!mappedExistingIds.contains(existing.getSeatId())) {
-                toRetire.add(existing);
-            }
-        }
-        List<SeatConflict> conflicts = collectSeatConflicts(toRetire);
+        List<SeatConflict> conflicts = collectSeatConflicts(currentSeats);
         if (!conflicts.isEmpty()) {
             throw WookAdminApiException.conflict(
-                    "LAYOUT_REPLACEMENT_CONFLICT",
-                    "점유 중이거나 차량·미출차 기록이 연결된 주차면은 제외할 수 없습니다.",
+                    "ZONE_NOT_EMPTY",
+                    "구역에 주차 중이거나 연결된 차량이 있어 주차면을 수정할 수 없습니다. 차량이 모두 없는 상태에서 다시 시도해 주세요.",
                     Map.of("conflicts", conflicts));
         }
 
-        // 1) 제외 면을 물리 삭제하지 않고 retiredAt으로만 표시해 과거 FK/이력을 보존한다. (수동 active 값도 보존)
-        for (SeatEntity retireSeat : toRetire) {
-            retireSeat.retire(now);
-        }
-        if (!toRetire.isEmpty()) {
-            seatRepository.saveAllAndFlush(toRetire);
-        }
-
-        // 2) 유지 면 번호 변경 시 일시적 유니크 충돌을 피하기 위해 2단계 갱신
-        List<SeatEntity> retainedToRename = new ArrayList<>();
-        Map<Long, String> targetSeatNos = new HashMap<>();
-        int retainedCount = 0;
-        for (Map.Entry<String, Long> entry : mappingByDetectedId.entrySet()) {
-            Long existingSeatId = entry.getValue();
-            if (existingSeatId != null) {
-                retainedCount++;
-                SeatEntity existing = currentById.get(existingSeatId);
-                String targetNo = detectedById.get(entry.getKey()).seatNo();
-                if (!existing.getSeatNo().equals(targetNo)) {
-                    retainedToRename.add(existing);
-                    targetSeatNos.put(existingSeatId, targetNo);
-                }
-            }
-        }
-        if (!retainedToRename.isEmpty()) {
-            for (int i = 0; i < retainedToRename.size(); i++) {
-                SeatEntity s = retainedToRename.get(i);
-                s.changeDetails("~R" + i + "_" + (s.getSeatId() % 10000), s.getSeatType());
-            }
-            seatRepository.saveAllAndFlush(retainedToRename);
-            for (SeatEntity s : retainedToRename) {
-                s.changeDetails(targetSeatNos.get(s.getSeatId()), s.getSeatType());
-            }
-            seatRepository.saveAllAndFlush(retainedToRename);
+        // 구역이 완전히 비어 있으므로 기존 주차면 삭제(과거 완료 기록은 FK ON DELETE SET NULL로 보존) 후 신규 생성
+        int removedCount = currentSeats.size();
+        if (!currentSeats.isEmpty()) {
+            seatRepository.deleteAll(currentSeats);
+            seatRepository.flush();
         }
 
-        // 3) 신규 면 생성 (NORMAL / active=true / occupancyStatus=EMPTY), 기존 유지 면의 점유·기록은 보존
-        List<SeatEntity> addedSeats = new ArrayList<>();
-        Map<String, SeatEntity> finalSeatByDetectedId = new LinkedHashMap<>();
-        for (Map.Entry<String, Long> entry : mappingByDetectedId.entrySet()) {
-            String did = entry.getKey();
-            Long existingSeatId = entry.getValue();
-            if (existingSeatId != null) {
-                finalSeatByDetectedId.put(did, currentById.get(existingSeatId));
-            } else {
-                DetectedSeatItem detected = detectedById.get(did);
-                SeatEntity created = new SeatEntity(zone, detected.seatNo(), SeatType.NORMAL);
-                addedSeats.add(created);
-                finalSeatByDetectedId.put(did, created);
-            }
+        // mappings가 전달되면 해당 detectedId 목록 사용, 없으면 분석된 전체 detectedSeats 사용
+        List<DetectedSeatItem> seatsToCreate = resolveDetectedSeatsToCreate(analysis.seats, request.mappings());
+        List<SeatEntity> addedSeats = new ArrayList<>(seatsToCreate.size());
+        Map<String, SeatEntity> seatByDetectedId = new LinkedHashMap<>();
+        for (DetectedSeatItem detected : seatsToCreate) {
+            SeatEntity created = new SeatEntity(zone, detected.seatNo(), SeatType.NORMAL);
+            addedSeats.add(created);
+            seatByDetectedId.put(detected.detectedId(), created);
         }
         if (!addedSeats.isEmpty()) {
             seatRepository.saveAllAndFlush(addedSeats);
         }
 
-        // 4) 단일 배치 원본(WookZoneLayoutV2Entity)에 정규화 좌표 [0, 1]과 revision+1을 저장
-        long nextRevision = currentRevision + 1;
-        int refW = payload.imageSize().width();
-        int refH = payload.imageSize().height();
-        List<PhotoLayoutSeat> normalizedLayoutSeats = new ArrayList<>(finalSeatByDetectedId.size());
-        for (Map.Entry<String, SeatEntity> entry : finalSeatByDetectedId.entrySet()) {
-            DetectedSeatItem detected = detectedById.get(entry.getKey());
-            SeatEntity seat = entry.getValue();
+        // parking_zone_layout에 정규화 좌표 [0, 1] 저장
+        int refW = analysis.imageSize.width();
+        int refH = analysis.imageSize.height();
+        List<PhotoLayoutSeat> normalizedLayoutSeats = new ArrayList<>(seatsToCreate.size());
+        for (DetectedSeatItem detected : seatsToCreate) {
+            SeatEntity seat = seatByDetectedId.get(detected.detectedId());
             String canonical = WookPersistenceV2Service.canonicalSeatNo(seat.getSeatNo(), zone.getZoneName());
             List<List<Double>> normPoly = normalizePolygon(detected.polygon(), refW, refH);
-            normalizedLayoutSeats.add(new PhotoLayoutSeat(seat.getSeatId(), seat.getSeatNo(), canonical, normPoly,
-                    detected.confidence()));
+            normalizedLayoutSeats.add(new PhotoLayoutSeat(
+                    seat.getSeatId(), seat.getSeatNo(), canonical, normPoly, detected.confidence()));
         }
         normalizedLayoutSeats.sort(Comparator.comparing(PhotoLayoutSeat::canonicalNo, WookSeatPhotoReplacementService::compareCanonical)
                 .thenComparing(PhotoLayoutSeat::seatId));
 
         String seatsJson = writeJson(normalizedLayoutSeats);
+        WookZoneLayoutV2Entity currentLayout = zoneLayoutRepository.findById(zoneId).orElse(null);
         WookZoneLayoutV2Entity layoutEntity = currentLayout != null
                 ? currentLayout
                 : WookZoneLayoutV2Entity.builder()
@@ -477,92 +271,53 @@ public class WookSeatPhotoReplacementService {
                         .referenceWidth(refW)
                         .referenceHeight(refH)
                         .seatsJson(seatsJson)
-                        .revision(nextRevision)
                         .build();
         layoutEntity.setReferenceWidth(refW);
         layoutEntity.setReferenceHeight(refH);
         layoutEntity.setSeatsJson(seatsJson);
-        layoutEntity.setRevision(nextRevision);
         zoneLayoutRepository.saveAndFlush(layoutEntity);
 
-        // 5) 분석 상태를 APPLIED로 마킹하고 감사 이력 + 멱등 응답 저장
-        analysis.setStatus("APPLIED");
-        analysis.setLatest(false);
-        analysis.setUpdatedAt(now);
-        analysisRepository.saveAndFlush(analysis);
+        analysesById.remove(analysisId);
 
-        auditRepository.saveAndFlush(WookParkingAuditEntity.builder()
-                .eventType(WookParkingAuditEntity.EVENT_LAYOUT_REPLACED)
-                .requestId(requestId)
-                .branchId(branchId)
-                .branchName(zone.getFloor().getBranch().getName())
-                .floorId(zone.getFloor().getFloorId())
-                .floorName(zone.getFloor().getFloorName())
-                .zoneId(zone.getZoneId())
-                .zoneName(zone.getZoneName())
-                .adminId(admin.getAdminId())
-                .adminName(admin.getName())
-                .reason("사진 기반 구역 배치 교체 (revision=" + nextRevision + ")")
-                .processedAt(now)
-                .build());
-
-        List<SeatEntity> finalSortedSeats = loadSortedActiveSeats(zoneId, zone.getZoneName());
+        List<SeatEntity> finalSortedSeats = loadSortedSeats(zoneId, zone.getZoneName());
         List<LayoutSeatItem> seatItems = buildLayoutSeatItems(finalSortedSeats, layoutEntity);
-        ReplaceLayoutResponse response = new ReplaceLayoutResponse(
-                zoneId,
-                nextRevision,
-                addedSeats.size(),
-                retainedCount,
-                toRetire.size(),
-                seatItems);
-
-        idempotencyRepository.saveAndFlush(WookParkingIdempotencyEntity.builder()
-                .adminId(admin.getAdminId())
-                .scope(SCOPE_REPLACE_LAYOUT)
-                .requestId(requestId)
-                .requestHash(requestHash)
-                .responseJson(writeJson(response))
-                .createdAt(now)
-                .build());
-
         notificationService.signalBranchAdmins(branchId, NotificationService.PARKING_CHANGED);
-        return response;
+
+        return new ReplaceLayoutResponse(
+                zoneId,
+                1L,
+                addedSeats.size(),
+                0,
+                removedCount,
+                seatItems);
     }
 
-    private PreviewComputation computePreview(
-            String zoneName, List<SeatEntity> currentSeats, List<DetectedSeatItem> detectedSeats) {
-        Map<String, SeatEntity> currentByCanonical = new HashMap<>();
-        for (SeatEntity s : currentSeats) {
-            currentByCanonical.put(WookPersistenceV2Service.canonicalSeatNo(s.getSeatNo(), zoneName), s);
+    private List<DetectedSeatItem> resolveDetectedSeatsToCreate(
+            List<DetectedSeatItem> detectedSeats, List<SeatMappingInput> mappings) {
+        if (mappings == null || mappings.isEmpty()) {
+            return detectedSeats;
         }
-
-        List<DiffEntry> added = new ArrayList<>();
-        List<DiffEntry> retained = new ArrayList<>();
-        Set<Long> matchedSeatIds = new HashSet<>();
-
+        Map<String, DetectedSeatItem> byId = new LinkedHashMap<>();
         for (DetectedSeatItem d : detectedSeats) {
-            String canonical = WookPersistenceV2Service.canonicalSeatNo(d.seatNo(), zoneName);
-            SeatEntity match = currentByCanonical.get(canonical);
-            if (match != null && matchedSeatIds.add(match.getSeatId())) {
-                retained.add(new DiffEntry(d.detectedId(), match.getSeatId(), d.seatNo()));
-            } else {
-                added.add(new DiffEntry(d.detectedId(), null, d.seatNo()));
-            }
+            byId.put(d.detectedId(), d);
         }
-
-        List<SeatEntity> removedSeats = new ArrayList<>();
-        List<DiffEntry> removed = new ArrayList<>();
-        for (SeatEntity existing : currentSeats) {
-            if (!matchedSeatIds.contains(existing.getSeatId())) {
-                removedSeats.add(existing);
-                removed.add(new DiffEntry(null, existing.getSeatId(), existing.getSeatNo()));
+        List<DetectedSeatItem> selected = new ArrayList<>(mappings.size());
+        Set<String> seen = new HashSet<>();
+        for (SeatMappingInput input : mappings) {
+            if (input == null || input.detectedId() == null || input.detectedId().isBlank()) {
+                throw WookAdminApiException.badRequest("INVALID_MAPPINGS", "mappings에 유효하지 않은 detectedId가 있습니다.");
             }
+            String did = input.detectedId().trim();
+            DetectedSeatItem item = byId.get(did);
+            if (item == null) {
+                throw WookAdminApiException.badRequest("INVALID_MAPPINGS", "분석 결과에 없는 detectedId입니다: " + did);
+            }
+            if (!seen.add(did)) {
+                throw WookAdminApiException.badRequest("DUPLICATE_MAPPING", "중복된 detectedId 매핑입니다: " + did);
+            }
+            selected.add(item);
         }
-
-        List<SeatConflict> conflicts = collectSeatConflicts(removedSeats);
-        // 제외 면과 신규 면이 동시에 존재하면 번호 재부여 가능성이 있어 관리자 매핑 검토를 요구한다.
-        boolean mappingRequiresReview = (!added.isEmpty() && !removed.isEmpty()) || !conflicts.isEmpty();
-        return new PreviewComputation(new LayoutDiff(added, retained, removed), conflicts, mappingRequiresReview);
+        return selected;
     }
 
     private List<SeatConflict> collectSeatConflicts(List<SeatEntity> targetSeats) {
@@ -698,6 +453,11 @@ public class WookSeatPhotoReplacementService {
         return result;
     }
 
+    private void pruneExpiredAnalyses() {
+        LocalDateTime now = nowSeoul();
+        analysesById.entrySet().removeIf(e -> !e.getValue().expiresAt.isAfter(now));
+    }
+
     private static List<List<Double>> normalizePolygon(List<List<Double>> pixelPolygon, int width, int height) {
         List<List<Double>> normalized = new ArrayList<>(pixelPolygon.size());
         for (List<Double> pt : pixelPolygon) {
@@ -722,7 +482,7 @@ public class WookSeatPhotoReplacementService {
         return zone;
     }
 
-    private List<SeatEntity> loadSortedActiveSeats(Long zoneId, String zoneName) {
+    private List<SeatEntity> loadSortedSeats(Long zoneId, String zoneName) {
         List<SeatEntity> seats = new ArrayList<>(seatRepository.findAllByZone_ZoneId(zoneId));
         seats.sort(Comparator.comparing(
                         (SeatEntity s) -> WookPersistenceV2Service.canonicalSeatNo(s.getSeatNo(), zoneName),
@@ -736,7 +496,7 @@ public class WookSeatPhotoReplacementService {
             throw WookAdminApiException.badRequest("INVALID_FILE", "분석할 주차장 사진 파일이 필요합니다.");
         }
         if (file.getSize() > maxImageBytes) {
-            throw new WookAdminApiException(HttpStatus.PAYLOAD_TOO_LARGE, "FILE_TOO_LARGE",
+            throw new WookAdminApiException(HttpStatus.CONTENT_TOO_LARGE, "FILE_TOO_LARGE",
                     "업로드 가능한 사진 크기를 초과했습니다.");
         }
         String originalName = file.getOriginalFilename() == null ? "zone.jpg" : file.getOriginalFilename().trim();
@@ -751,7 +511,7 @@ public class WookSeatPhotoReplacementService {
         try {
             byte[] bytes = file.getBytes();
             if (bytes.length > maxImageBytes) {
-                throw new WookAdminApiException(HttpStatus.PAYLOAD_TOO_LARGE, "FILE_TOO_LARGE",
+                throw new WookAdminApiException(HttpStatus.CONTENT_TOO_LARGE, "FILE_TOO_LARGE",
                         "업로드 가능한 사진 크기를 초과했습니다.");
             }
             String safeCt = ctAllowed ? contentType : "image/jpeg";
@@ -790,18 +550,6 @@ public class WookSeatPhotoReplacementService {
         }
     }
 
-    private <T> T readJson(String json, Class<T> type) {
-        try {
-            return jsonMapper.readValue(json, type);
-        } catch (JacksonException e) {
-            throw new IllegalStateException("JSON 역직렬화에 실패했습니다.", e);
-        }
-    }
-
-    private static String sha256(String input) {
-        return sha256(input.getBytes(UTF_8));
-    }
-
     private static String sha256(byte[] input) {
         try {
             return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(input));
@@ -821,24 +569,14 @@ public class WookSeatPhotoReplacementService {
     private record ValidatedFile(byte[] bytes, String filename, String contentType, String sha256) {
     }
 
-    private record AnalysisRegistration(
+    private record InMemoryPhotoAnalysis(
             String analysisId,
-            String zoneName,
-            long baseRevision,
-            PhotoAnalysisResponse replayedResponse) {
-        static AnalysisRegistration created(String analysisId, String zoneName, long baseRevision) {
-            return new AnalysisRegistration(analysisId, zoneName, baseRevision, null);
-        }
-
-        static AnalysisRegistration replayed(PhotoAnalysisResponse response) {
-            return new AnalysisRegistration(null, null, 0L, response);
-        }
-    }
-
-    private record PreviewComputation(
-            LayoutDiff diff,
-            List<SeatConflict> conflicts,
-            boolean mappingRequiresReview) {
+            Long zoneId,
+            Long branchId,
+            Long adminId,
+            ImageSize imageSize,
+            List<DetectedSeatItem> seats,
+            LocalDateTime expiresAt) {
     }
 
     public record PhotoLayoutSeat(
@@ -847,11 +585,5 @@ public class WookSeatPhotoReplacementService {
             @com.fasterxml.jackson.annotation.JsonProperty("canonical_no") String canonicalNo,
             List<List<Double>> polygon,
             Double confidence) {
-    }
-
-    public record StoredAnalysisPayload(
-            ImageSize imageSize,
-            List<DetectedSeatItem> seats,
-            boolean mappingRequiresReview) {
     }
 }

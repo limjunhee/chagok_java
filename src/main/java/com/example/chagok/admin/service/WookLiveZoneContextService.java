@@ -105,7 +105,7 @@ public class WookLiveZoneContextService {
             }
             seatNosById.put(seat.getSeatId(), seatNo);
             canonicalById.put(seat.getSeatId(), canonical);
-            if (seat.isActive() && !seat.isRetired() && zone.isActive() && zone.getFloor().isActive()) {
+            if (seat.isActive() && zone.isActive() && zone.getFloor().isActive()) {
                 activeSeatIds.add(seat.getSeatId());
             }
         }

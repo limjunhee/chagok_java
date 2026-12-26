@@ -25,8 +25,6 @@ import com.example.chagok.admin.config.WookAdminConfig;
 import com.example.chagok.admin.model.dto.WookParkingManagementDtos.ParkingHistoryItem;
 import com.example.chagok.admin.model.dto.WookParkingManagementDtos.ParkingHistoryPageResponse;
 import com.example.chagok.admin.model.entity.AdminEntity;
-import com.example.chagok.admin.model.entity.WookParkingAuditEntity;
-import com.example.chagok.admin.repository.WookParkingAuditRepository;
 import com.example.chagok.auth.service.AccessChecker;
 import com.example.chagok.config.jwt.LoginUser;
 import com.example.chagok.parking_seat.model.entity.SeatEntity;
@@ -42,7 +40,6 @@ public class WookParkingHistoryService {
 
     private final AccessChecker accessChecker;
     private final EntityManager entityManager;
-    private final WookParkingAuditRepository auditRepository;
     private final Clock clock;
 
     public ParkingHistoryPageResponse getHistory(
@@ -74,11 +71,14 @@ public class WookParkingHistoryService {
             throw WookAdminApiException.badRequest("INVALID_DATE_RANGE", "from은 to보다 늦을 수 없습니다.");
         }
 
+        if (forcedOnly) {
+            return new ParkingHistoryPageResponse(List.of(), page, size, 0L, 0);
+        }
+
         LocalDateTime startAt = startDate.atStartOfDay();
         LocalDateTime endExclusive = endDate.plusDays(1).atStartOfDay();
         String platePattern = normalizePlatePattern(keyword);
 
-        // 목록과 count가 정확히 같은 FROM/WHERE 조건을 공유한다.
         StringBuilder whereClause = new StringBuilder("""
                  from ParkingRecordEntity r
                  join r.vehicle v
@@ -99,48 +99,16 @@ public class WookParkingHistoryService {
             params.put("platePattern", platePattern);
         }
         if (floorId != null) {
-            whereClause.append("""
-                     and (
-                       f.floorId = :floorId
-                       or exists (
-                         select 1 from WookParkingAuditEntity a
-                         where a.recordId = r.recordId
-                           and a.eventType = :forceExitEvent
-                           and a.floorId = :floorId
-                       )
-                     )
-                    """);
+            whereClause.append(" and f.floorId = :floorId ");
             params.put("floorId", floorId);
-            params.put("forceExitEvent", WookParkingAuditEntity.EVENT_ADMIN_FORCE_EXIT);
         }
         if (zoneId != null) {
-            whereClause.append("""
-                     and (
-                       z.zoneId = :zoneId
-                       or exists (
-                         select 1 from WookParkingAuditEntity a
-                         where a.recordId = r.recordId
-                           and a.eventType = :forceExitEvent
-                           and a.zoneId = :zoneId
-                       )
-                     )
-                    """);
+            whereClause.append(" and z.zoneId = :zoneId ");
             params.put("zoneId", zoneId);
-            params.put("forceExitEvent", WookParkingAuditEntity.EVENT_ADMIN_FORCE_EXIT);
         }
         if (status != null) {
             whereClause.append(" and r.status = :status ");
             params.put("status", status);
-        }
-        if (forcedOnly) {
-            whereClause.append("""
-                     and exists (
-                       select 1 from WookParkingAuditEntity a
-                       where a.recordId = r.recordId
-                         and a.eventType = :forceExitEvent
-                     )
-                    """);
-            params.put("forceExitEvent", WookParkingAuditEntity.EVENT_ADMIN_FORCE_EXIT);
         }
 
         TypedQuery<Long> countQuery = entityManager.createQuery("select count(r)" + whereClause, Long.class);
@@ -164,7 +132,6 @@ public class WookParkingHistoryService {
             return new ParkingHistoryPageResponse(List.of(), page, size, totalElements, totalPages);
         }
 
-        // N+1 없이 필요한 연관 엔티티를 한 번에 조회 (제외된 면·위치 없는 기록도 보존)
         List<ParkingRecordEntity> fetched = entityManager.createQuery("""
                 select r
                 from ParkingRecordEntity r
@@ -183,65 +150,32 @@ public class WookParkingHistoryService {
             recordById.put(r.getRecordId(), r);
         }
 
-        Map<Long, WookParkingAuditEntity> forceAuditByRecordId = new HashMap<>();
-        List<WookParkingAuditEntity> audits = auditRepository
-                .findAllByEventTypeAndRecordIdInOrderByProcessedAtDescAuditIdDesc(
-                        WookParkingAuditEntity.EVENT_ADMIN_FORCE_EXIT, pageIds);
-        for (WookParkingAuditEntity audit : audits) {
-            if (audit.getRecordId() != null) {
-                forceAuditByRecordId.putIfAbsent(audit.getRecordId(), audit);
-            }
-        }
-
         List<ParkingHistoryItem> items = new ArrayList<>(pageIds.size());
         for (Long recordId : pageIds) {
             ParkingRecordEntity record = recordById.get(recordId);
-            if (record == null) {
-                continue;
+            if (record != null) {
+                items.add(toHistoryItem(record));
             }
-            WookParkingAuditEntity forceAudit = forceAuditByRecordId.get(recordId);
-            items.add(toHistoryItem(record, forceAudit));
         }
 
         return new ParkingHistoryPageResponse(items, page, size, totalElements, totalPages);
     }
 
-    private static ParkingHistoryItem toHistoryItem(
-            ParkingRecordEntity record, WookParkingAuditEntity forceAudit) {
+    private static ParkingHistoryItem toHistoryItem(ParkingRecordEntity record) {
         SeatEntity seat = record.getSeat();
-
-        // 감사 로그의 위치 스냅샷을 우선 사용하고, 없으면 실제 연결된 엔티티에서 읽는다 (없는 값은 null 유지)
-        String branchName = firstNonNull(
-                forceAudit == null ? null : forceAudit.getBranchName(),
-                record.getBranch() == null ? null : record.getBranch().getName());
-        String floorName = firstNonNull(
-                forceAudit == null ? null : forceAudit.getFloorName(),
-                (seat != null && seat.getZone() != null && seat.getZone().getFloor() != null)
-                        ? seat.getZone().getFloor().getFloorName()
-                        : null);
-        String zoneName = firstNonNull(
-                forceAudit == null ? null : forceAudit.getZoneName(),
-                (seat != null && seat.getZone() != null) ? seat.getZone().getZoneName() : null);
-        String seatNo = firstNonNull(
-                forceAudit == null ? null : forceAudit.getSeatNo(),
-                seat == null ? null : seat.getSeatNo());
+        String branchName = record.getBranch() == null ? null : record.getBranch().getName();
+        String floorName = (seat != null && seat.getZone() != null && seat.getZone().getFloor() != null)
+                ? seat.getZone().getFloor().getFloorName()
+                : null;
+        String zoneName = (seat != null && seat.getZone() != null) ? seat.getZone().getZoneName() : null;
+        String seatNo = seat == null ? null : seat.getSeatNo();
 
         LocalDateTime entryLocal = record.getEntryTime();
         LocalDateTime exitLocal = record.getExitTime();
         LocalDateTime eventLocal = exitLocal != null ? exitLocal : entryLocal;
-
         Long durationSeconds = exitLocal != null
                 ? Math.max(0L, Duration.between(entryLocal, exitLocal).getSeconds())
                 : null;
-
-        String exitType;
-        if (exitLocal == null) {
-            exitType = null;
-        } else if (forceAudit != null) {
-            exitType = WookParkingAuditEntity.EVENT_ADMIN_FORCE_EXIT;
-        } else {
-            exitType = "NORMAL";
-        }
 
         return new ParkingHistoryItem(
                 record.getRecordId(),
@@ -256,10 +190,10 @@ public class WookParkingHistoryService {
                 toSeoulOffset(eventLocal),
                 durationSeconds,
                 record.getStatus(),
-                exitType,
-                forceAudit == null ? null : forceAudit.getAdminName(),
-                forceAudit == null ? null : forceAudit.getReason(),
-                forceAudit == null ? null : toSeoulOffset(forceAudit.getProcessedAt()));
+                exitLocal == null ? null : "NORMAL",
+                null,
+                null,
+                null);
     }
 
     private static String normalizePlatePattern(String keyword) {
@@ -268,10 +202,6 @@ public class WookParkingHistoryService {
         }
         String cleaned = keyword.replaceAll("\\s+", "").toLowerCase(Locale.ROOT);
         return cleaned.isEmpty() ? null : "%" + cleaned + "%";
-    }
-
-    private static String firstNonNull(String a, String b) {
-        return a != null ? a : b;
     }
 
     private static OffsetDateTime toSeoulOffset(LocalDateTime dt) {

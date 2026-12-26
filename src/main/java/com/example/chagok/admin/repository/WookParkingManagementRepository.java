@@ -34,7 +34,6 @@ public interface WookParkingManagementRepository extends Repository<SeatEntity, 
             select s
             from SeatEntity s
             where s.zone.zoneId = :zoneId
-              and s.retiredAt is null
             order by s.seatId asc
             """)
     List<SeatEntity> findActiveSeatsByZoneForUpdate(@Param("zoneId") Long zoneId);
@@ -62,6 +61,10 @@ public interface WookParkingManagementRepository extends Repository<SeatEntity, 
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("select v from VehicleEntity v where v.vehicleId = :vehicleId")
     Optional<VehicleEntity> findVehicleByIdForUpdate(@Param("vehicleId") Long vehicleId);
+
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("select r from ParkingRecordEntity r where r.recordId = :recordId")
+    Optional<ParkingRecordEntity> findRecordByIdForUpdate(@Param("recordId") Long recordId);
 
     @Modifying(flushAutomatically = true, clearAutomatically = true)
     @Query("""

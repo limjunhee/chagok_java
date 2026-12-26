@@ -259,7 +259,6 @@ class WookLiveParkingIntegrationTest {
                           }
                         ]
                         """)
-                .revision(1L)
                 .build());
 
         admin1A = AdminEntity.builder().adminId(ADMIN_1A_ID).branch(branch1)
@@ -465,7 +464,6 @@ class WookLiveParkingIntegrationTest {
                 .referenceWidth(1920)
                 .referenceHeight(1080)
                 .seatsJson("[{\"seat_id\":101,\"seat_no\":\"A-01\",\"polygon\":[[0.1,0.2],[0.2,0.2],[0.2,0.4],[0.1,0.4]]}]")
-                .revision(1L)
                 .build());
         HttpResponse<String> mismatch = postCreateSession(origin, ZONE_1_ID, admin1AToken, "v.mp4");
         assertThat(mismatch.statusCode()).isEqualTo(422);
@@ -793,7 +791,6 @@ class WookLiveParkingIntegrationTest {
                           }
                         ]
                         """)
-                .revision(1L)
                 .build();
     }
 

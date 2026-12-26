@@ -42,9 +42,6 @@ public class SeatEntity extends BaseTime {
     @Column(name = "last_detected_at")
     private LocalDateTime lastDetectedAt;
 
-    @Column(name = "retired_at")
-    private LocalDateTime retiredAt;
-
     public SeatEntity(ZoneEntity zone, String seatNo, SeatType seatType) {
         this.zone = zone;
         this.seatNo = seatNo;
@@ -63,13 +60,5 @@ public class SeatEntity extends BaseTime {
     public void updateOccupancy(OccupancyStatus occupancyStatus, LocalDateTime detectedAt) {
         this.occupancyStatus = occupancyStatus;
         this.lastDetectedAt = detectedAt;
-    }
-
-    public boolean isRetired() {
-        return retiredAt != null;
-    }
-
-    public void retire(LocalDateTime retiredAt) {
-        this.retiredAt = retiredAt;
     }
 }

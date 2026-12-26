@@ -1,4 +1,5 @@
--- PostgreSQL: current JPA entity mappings (13 tables).
+-- PostgreSQL: base business tables plus V2 analysis tables (15 tables).
+-- Not a complete schema for every current feature; see README.md in this folder.
 -- Run once against an empty database. This is not a migration for an existing DB.
 -- Optional, in a separate connection/statement: CREATE DATABASE chagok;
 -- Then connect to chagok before running this file.
@@ -230,13 +231,13 @@ CREATE TABLE wook_analysis_result_v2 (
 CREATE INDEX idx_wook_analysis_v2_session ON wook_analysis_result_v2 (session_id, entry_order);
 CREATE INDEX idx_wook_analysis_v2_record ON wook_analysis_result_v2 (record_id);
 
-CREATE TABLE wook_zone_layout_v2 (
+CREATE TABLE parking_zone_layout (
     zone_id BIGINT PRIMARY KEY,
     reference_width INTEGER NOT NULL,
     reference_height INTEGER NOT NULL,
     seats_json TEXT NOT NULL,
     updated_at TIMESTAMP(6) WITHOUT TIME ZONE NOT NULL,
-    CONSTRAINT fk_wook_zone_layout_v2_zone FOREIGN KEY (zone_id) REFERENCES parking_zone (zone_id)
+    CONSTRAINT fk_parking_zone_layout_zone FOREIGN KEY (zone_id) REFERENCES parking_zone (zone_id)
         ON DELETE CASCADE
 );
 

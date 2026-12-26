@@ -228,8 +228,8 @@ public class WookParkingOnlyPersistenceService {
             }
 
             SeatEntity seat = seatResolution.seat();
-            if (seat.isRetired() || !seat.isActive() || !seat.getZone().isActive() || !seat.getZone().getFloor().isActive()) {
-                String reason = seat.isRetired() ? "배치 교체로 제외된 주차면입니다." : "비활성화된 주차면입니다.";
+            if (!seat.isActive() || !seat.getZone().isActive() || !seat.getZone().getFloor().isActive()) {
+                String reason = "비활성화된 주차면입니다.";
                 resolved.add(new ResolvedAnalysisRow(
                         vehicleId,
                         seat.getSeatId(),
@@ -282,12 +282,11 @@ public class WookParkingOnlyPersistenceService {
         // 2) 대상 주차면을 비관적 잠금으로 조회해 제외 여부·소속 관계·활성 여부·최신 점유 상태를 검사한다.
         SeatEntity targetSeat = seatRepository.findByIdForUpdate(seatId)
                 .orElseThrow(() -> WookParkingOnlyApiException.badRequest("INVALID_SEAT", "주차면을 찾을 수 없습니다."));
-        if (targetSeat.isRetired()
-                || !targetSeat.getZone().getZoneId().equals(zoneId)
+        if (!targetSeat.getZone().getZoneId().equals(zoneId)
                 || !targetSeat.getZone().getFloor().getFloorId().equals(floorId)
                 || !targetSeat.getZone().getFloor().getBranch().getBranchId().equals(branchId)) {
             throw WookParkingOnlyApiException.badRequest(
-                    "INVALID_SEAT", "주차면이 세션의 지점·층·구역과 일치하지 않거나 배치 교체로 제외되었습니다.");
+                    "INVALID_SEAT", "주차면이 세션의 지점·층·구역과 일치하지 않습니다.");
         }
         if (!targetSeat.isActive()
                 || !targetSeat.getZone().isActive()
