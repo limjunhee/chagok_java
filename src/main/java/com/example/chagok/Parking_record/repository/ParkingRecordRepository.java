@@ -65,12 +65,13 @@ public interface ParkingRecordRepository extends JpaRepository<ParkingRecordEnti
     List<ParkingRecordEntity> findOpenRecords(@Param("branchId") Long branchId,
             @Param("vehicleId") Long vehicleId);
 
-    // 특정 주차면에 현재 연결되어 있고 아직 출차하지 않은 기록
+    // 특정 주차면에 현재 물리적으로 점유 연결되어 있고 아직 출차하지 않은 기록 (EXITING은 과거 위치 이력이므로 제외)
     @Query("""
             select r from ParkingRecordEntity r
             join fetch r.vehicle
             where r.seat.seatId = :seatId
               and r.exitTime is null
+              and r.status <> com.example.chagok.Parking_record.model.entity.RecordStatus.EXITING
             order by r.entryTime desc
             """)
     List<ParkingRecordEntity> findOpenRecordsBySeat(@Param("seatId") Long seatId);

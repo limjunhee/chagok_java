@@ -120,7 +120,7 @@ CREATE TABLE parking_record (
     entry_time TIMESTAMP(6) WITHOUT TIME ZONE NOT NULL,
     exit_time TIMESTAMP(6) WITHOUT TIME ZONE,
     status VARCHAR(20) NOT NULL
-        CHECK (status IN ('ENTERED', 'PARKED', 'EXITED', 'NEEDS_CHECK')),
+        CHECK (status IN ('ENTERED', 'PARKED', 'EXITING', 'EXITED', 'NEEDS_CHECK')),
     status_changed_at TIMESTAMP(6) WITHOUT TIME ZONE,
     fee_amount INTEGER,
     payment_state VARCHAR(20) CHECK (payment_state IN ('UNPAID', 'PAID', 'FREE')),

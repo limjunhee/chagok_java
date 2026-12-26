@@ -34,4 +34,8 @@ public class WookZoneLayoutV2Entity extends BaseTime {
 
     @Column(name = "seats_json", nullable = false, columnDefinition = "TEXT")
     private String seatsJson;
+
+    @Builder.Default
+    @Column(name = "revision", nullable = false, columnDefinition = "bigint default 1")
+    private long revision = 1L;
 }

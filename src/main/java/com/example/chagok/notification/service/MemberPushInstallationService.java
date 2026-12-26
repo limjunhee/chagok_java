@@ -96,7 +96,16 @@ public class MemberPushInstallationService {
         sendTest(installation, "차곡 테스트", "버튼 연결 성공");
     }
 
-    private void sendTest(PushInstallationEntity installation, String title, String body) {
+    public void sendAdminTest(Long memberId, UUID installationId, String title, String body) {
+        PushInstallationEntity installation = pushInstallationRepository
+                .findByInstallationIdAndMemberId(installationId, memberId)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND,
+                        "선택한 회원에게 등록된 기기를 찾을 수 없습니다."));
+        sendTest(installation, title, body);
+    }
+
+    public FirebasePushSender.SendResult dispatchRawMessage(
+            PushInstallationEntity installation, String title, String body) {
         Message.Builder builder = Message.builder()
                 .setFid(installation.getFid())
                 .putData("type", "TEST");
@@ -110,19 +119,23 @@ public class MemberPushInstallationService {
             // Android는 기존처럼 시스템이 백그라운드 알림을 표시하는 notification을 유지합니다.
             builder.setNotification(Notification.builder().setTitle(title).setBody(body).build());
         }
-        Message message = builder.build();
+        FirebasePushSender.SendResult result = firebasePushSender.send(builder.build());
+        if (result == FirebasePushSender.SendResult.UNREGISTERED) {
+            // 발송 중 소유자나 FID가 바뀐 경우 새 등록을 보존합니다.
+            log.warn("Push installation cleanup requested reason=FCM_UNREGISTERED installationId={} memberId={}",
+                    installation.getInstallationId(), installation.getMemberId());
+            pushInstallationRepository.deleteOwnedWithFid(
+                    installation.getInstallationId(), installation.getMemberId(), installation.getFid());
+            pushInstallationChangeNotifier.changed();
+        }
+        return result;
+    }
 
-        switch (firebasePushSender.send(message)) {
+    private void sendTest(PushInstallationEntity installation, String title, String body) {
+        switch (dispatchRawMessage(installation, title, body)) {
             case ACCEPTED -> { }
-            case UNREGISTERED -> {
-                // 발송 중 소유자나 FID가 바뀐 경우 새 등록을 보존합니다.
-                log.warn("Push installation cleanup requested reason=FCM_UNREGISTERED installationId={} memberId={}",
-                        installation.getInstallationId(), installation.getMemberId());
-                pushInstallationRepository.deleteOwnedWithFid(
-                        installation.getInstallationId(), installation.getMemberId(), installation.getFid());
-                pushInstallationChangeNotifier.changed();
-                throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Firebase에 등록된 기기를 찾을 수 없습니다.");
-            }
+            case UNREGISTERED -> throw new ResponseStatusException(HttpStatus.NOT_FOUND,
+                    "Firebase에 등록된 기기를 찾을 수 없습니다.");
             case TEMPORARY_FAILURE -> throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,
                     "푸시 발송이 일시적으로 실패했습니다.");
             case DISABLED -> throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,

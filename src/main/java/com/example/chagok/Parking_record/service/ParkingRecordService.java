@@ -71,7 +71,17 @@ public class ParkingRecordService {
             // 기본값: 주차면을 알면 PARKED, 모르면 ENTERED(자리 찾는 중)
             dto.setStatus(seat == null ? RecordStatus.ENTERED : RecordStatus.PARKED);
         }
-        return ParkingRecordDto.entityToDto(parkingRecordRepository.save(dto.dtoToEntity(branch, seat, vehicle)));
+        if (!parkingRecordRepository.findOpenRecords(branch.getBranchId(), vehicle.getVehicleId()).isEmpty()) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "이미 미출차 주차 기록이 있는 차량입니다.");
+        }
+        ParkingRecordEntity record = dto.dtoToEntity(branch, seat, vehicle);
+        if (record.getStatus() == RecordStatus.PARKED) {
+            requireAvailableSeat(record, seat);
+            ParkingStateTransitions.park(record, seat, LocalDateTime.now(ZoneId.of("Asia/Seoul")));
+        }
+        ParkingRecordEntity saved = parkingRecordRepository.saveAndFlush(record);
+        notificationService.signalBranchAdmins(branch.getBranchId(), NotificationService.PARKING_CHANGED);
+        return ParkingRecordDto.entityToDto(saved);
     }
 
     // 31. 주차기록 조회
@@ -138,6 +148,16 @@ public class ParkingRecordService {
         ParkingRecordEntity record = findRecord(recordId);
         accessChecker.checkAdminBranch(loginUser, record.getBranch().getBranchId());
 
+        if (record.getExitTime() != null) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "이미 종료된 주차 기록입니다.");
+        }
+        vehicleRepository.findByPlateIgnoreSpaceForUpdate(record.getVehicle().getPlateNumber().replace(" ", ""))
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "차량을 찾을 수 없습니다."));
+        SeatEntity previousSeat = record.getSeat();
+        RecordStatus previousStatus = record.getStatus();
+
+        SeatEntity requestedSeat = dto.getSeatId() == null ? previousSeat : findSeat(dto.getSeatId());
+        if (dto.getStatus() == RecordStatus.PARKED) requireAvailableSeat(record, requestedSeat);
         record.setStatus(dto.getStatus());
         if (dto.getSeatId() != null) {
             SeatEntity seat = findSeat(dto.getSeatId());
@@ -150,8 +170,68 @@ public class ParkingRecordService {
             // 출차: 출차 시간을 안 보내면 지금 시간으로
             record.setExitTime(dto.getExitTime() == null ? LocalDateTime.now() : dto.getExitTime());
         }
+        LocalDateTime now = LocalDateTime.now(ZoneId.of("Asia/Seoul"));
+        if (dto.getStatus() == RecordStatus.PARKED) {
+            if (previousSeat != null && !previousSeat.getSeatId().equals(record.getSeat().getSeatId())
+                    && previousStatus != RecordStatus.EXITING) {
+                releaseSeat(record, previousSeat, now);
+            }
+            SeatEntity vehicleCurrentSeat = record.getVehicle().getSeat();
+            if (vehicleCurrentSeat != null && !vehicleCurrentSeat.getSeatId().equals(record.getSeat().getSeatId())) {
+                releaseSeat(record, vehicleCurrentSeat, now);
+            }
+            ParkingStateTransitions.park(record, record.getSeat(), now);
+        } else if (dto.getStatus() == RecordStatus.EXITED || dto.getStatus() == RecordStatus.EXITING
+                || dto.getStatus() == RecordStatus.ENTERED) {
+            if (previousStatus != RecordStatus.EXITING) {
+                releaseSeat(record, previousSeat, now);
+            }
+            SeatEntity vehicleCurrentSeat = record.getVehicle().getSeat();
+            if (vehicleCurrentSeat != null) {
+                releaseSeat(record, vehicleCurrentSeat, now);
+            }
+        }
+        ParkingRecordEntity saved = parkingRecordRepository.saveAndFlush(record);
+        notificationService.signalBranchAdmins(record.getBranch().getBranchId(), NotificationService.PARKING_CHANGED);
+        return ParkingRecordDto.entityToDto(saved);
+    }
 
-        return ParkingRecordDto.entityToDto(parkingRecordRepository.saveAndFlush(record));
+    private void requireAvailableSeat(ParkingRecordEntity record, SeatEntity seat) {
+        if (seat == null) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "주차 처리에는 주차면이 필요합니다.");
+        if (!seat.getZone().getFloor().getBranch().getBranchId().equals(record.getBranch().getBranchId())) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "기록과 주차면의 지점이 일치해야 합니다.");
+        }
+        seatRepository.findByIdForUpdate(seat.getSeatId())
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "주차면을 찾을 수 없습니다."));
+        boolean occupiedByOther = parkingRecordRepository.findOpenRecordsBySeat(seat.getSeatId()).stream()
+                .anyMatch(other -> !java.util.Objects.equals(other.getRecordId(), record.getRecordId())
+                        && other.getStatus() != RecordStatus.EXITING);
+        if (occupiedByOther) throw new ResponseStatusException(HttpStatus.CONFLICT, "다른 미출차 기록이 있는 주차면입니다.");
+        if (vehicleRepository.existsBySeat_SeatIdAndVehicleIdNot(seat.getSeatId(), record.getVehicle().getVehicleId())) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "다른 차량이 연결된 주차면입니다.");
+        }
+        boolean sameRecordSeat = record.getRecordId() != null && record.getSeat() != null
+                && record.getSeat().getSeatId().equals(seat.getSeatId());
+        boolean sameVehicleSeat = record.getVehicle().getSeat() != null
+                && record.getVehicle().getSeat().getSeatId().equals(seat.getSeatId());
+        if (seat.getOccupancyStatus() == com.example.chagok.parking_seat.model.entity.OccupancyStatus.OCCUPIED
+                && !sameRecordSeat && !sameVehicleSeat) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "점유 중인 주차면입니다.");
+        }
+        if (!seat.isActive() || seat.isRetired() || !seat.getZone().isActive() || !seat.getZone().getFloor().isActive()) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "사용할 수 없는 주차면입니다.");
+        }
+    }
+
+    private void releaseSeat(ParkingRecordEntity record, SeatEntity seat, LocalDateTime now) {
+        if (seat == null) return;
+        seatRepository.findByIdForUpdate(seat.getSeatId())
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "주차면을 찾을 수 없습니다."));
+        boolean stillInUse = seat != null && parkingRecordRepository.findOpenRecordsBySeat(seat.getSeatId()).stream()
+                .anyMatch(other -> !java.util.Objects.equals(other.getRecordId(), record.getRecordId())
+                        && other.getStatus() != RecordStatus.EXITING);
+        stillInUse |= vehicleRepository.existsBySeat_SeatIdAndVehicleIdNot(seat.getSeatId(), record.getVehicle().getVehicleId());
+        ParkingStateTransitions.release(record.getVehicle(), seat, now, stillInUse);
     }
 
     // 주차기록을 찾고, 없으면 404
@@ -194,7 +274,7 @@ public class ParkingRecordService {
         if (vehicleId == null) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "vehicleId가 필요합니다.");
         }
-        return vehicleRepository.findById(vehicleId)
+        return vehicleRepository.findByIdForUpdate(vehicleId)
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "차량을 찾을 수 없습니다."));
     }
 
@@ -267,7 +347,7 @@ public class ParkingRecordService {
 
     // 출차: 아직 출차 안 한 기록에 출차 시각과 EXITED 상태
     private PlateSaveResult exit(BranchEntity branch, String plate, LocalDateTime now, int order) {
-        Optional<VehicleEntity> vehicle = vehicleRepository.findByPlateIgnoreSpace(plate);
+        Optional<VehicleEntity> vehicle = vehicleRepository.findByPlateIgnoreSpaceForUpdate(plate);
         if (vehicle.isEmpty()) {
             return new PlateSaveResult(order, plate, "입차 기록 없음", null);
         }
@@ -276,9 +356,18 @@ public class ParkingRecordService {
             return new PlateSaveResult(order, plate, "입차 기록 없음", null);
         }
         ParkingRecordEntity record = open.get(0);
+        RecordStatus previousStatus = record.getStatus();
         String settle = paymentService.settleOnExit(record, now); // 정산 확인 (출차 시각 기준)
         record.setExitTime(now);
         record.setStatus(RecordStatus.EXITED);
+        // EXITING 상태는 이미 주차면 이탈 시 점유 해제되었으므로 과거 위치 이력(record.seat)의 점유를 덮어쓰지 않는다.
+        if (previousStatus != RecordStatus.EXITING) {
+            releaseSeat(record, record.getSeat(), now);
+        }
+        SeatEntity vehicleCurrentSeat = record.getVehicle().getSeat();
+        if (vehicleCurrentSeat != null) {
+            releaseSeat(record, vehicleCurrentSeat, now);
+        }
         return new PlateSaveResult(order, plate, settle, record.getRecordId());
     }
 

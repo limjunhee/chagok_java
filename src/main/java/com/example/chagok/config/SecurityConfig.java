@@ -140,6 +140,20 @@ public class SecurityConfig {
                         .hasRole("ADMIN")
                         .requestMatchers("/api/admin/wook-analysis/v2", "/api/admin/wook-analysis/v2/**")
                         .hasRole("ADMIN")
+                        .requestMatchers("/api/admin/wook-live-analysis/v1", "/api/admin/wook-live-analysis/v1/**")
+                        .hasRole("ADMIN")
+                        .requestMatchers("/api/admin/wook-live-parking/v1", "/api/admin/wook-live-parking/v1/**")
+                        .hasRole("ADMIN")
+                        .requestMatchers("/api/admin/wook-parking-only", "/api/admin/wook-parking-only/**")
+                        .hasRole("ADMIN")
+                        .requestMatchers("/api/admin/wook-push-test", "/api/admin/wook-push-test/**")
+                        .hasRole("ADMIN")
+                        .requestMatchers("/api/admin/wook-notices", "/api/admin/wook-notices/**")
+                        .hasRole("ADMIN")
+                        .requestMatchers("/api/admin/wook-parking", "/api/admin/wook-parking/**")
+                        .hasRole("ADMIN")
+                        .requestMatchers("/api/admin/wook-exit/v1", "/api/admin/wook-exit/v1/**")
+                        .hasRole("ADMIN")
                         .requestMatchers("/api/event", "/api/event/**")
                         .hasRole("MEMBER")
                         // 지점 생성·삭제는 샘플 SQL로 관리합니다.
@@ -248,6 +262,7 @@ public class SecurityConfig {
         configuration.setAllowedMethods(
                 List.of(
                         "GET",
+                        "HEAD",
                         "POST",
                         "PUT",
                         "PATCH",
@@ -257,7 +272,15 @@ public class SecurityConfig {
         configuration.setAllowedHeaders(
                 List.of(
                         "Authorization",
-                        "Content-Type"));
+                        "Content-Type",
+                        "Range"));
+
+        configuration.setExposedHeaders(
+                List.of(
+                        "Accept-Ranges",
+                        "Content-Range",
+                        "Content-Length",
+                        "Content-Disposition"));
 
         configuration.setAllowCredentials(true);
 

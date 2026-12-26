@@ -49,9 +49,23 @@ public class WookControllerV2 {
             @RequestParam("zoneId") Long zoneId,
             @RequestParam(name = "parkingEngine", defaultValue = "geometry") String parkingEngine,
             @RequestParam(name = "execution", defaultValue = "parallel") String execution,
-            @RequestParam(name = "persist", defaultValue = "false") boolean persist) {
+            @RequestParam(name = "persist", defaultValue = "false") boolean persist,
+            @RequestParam(name = "vehicleRetentionSec", required = false) String vehicleRetentionSec,
+            @RequestParam(name = "plateFrameStep", required = false) String plateFrameStep,
+            @RequestParam(name = "plateLostFrames", required = false) String plateLostFrames,
+            @RequestParam(name = "plateMaxOcrRuns", required = false) String plateMaxOcrRuns) {
         SessionAcceptedResponse accepted = wookServiceV2.createSession(
-                loginUser, plateVideo, parkingVideo, zoneId, parkingEngine, execution, persist);
+                loginUser,
+                plateVideo,
+                parkingVideo,
+                zoneId,
+                parkingEngine,
+                execution,
+                persist,
+                vehicleRetentionSec,
+                plateFrameStep,
+                plateLostFrames,
+                plateMaxOcrRuns);
         return ResponseEntity.status(HttpStatus.ACCEPTED).body(accepted);
     }
 

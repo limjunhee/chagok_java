@@ -44,4 +44,9 @@ public class VehicleEntity extends BaseTime {
         this.vehicleSize = vehicleSize;
         this.vehicleType = vehicleType;
     }
+
+    /** Current location only; historical ParkingRecord.seat is deliberately preserved on exit. */
+    public void changeParkingSeat(SeatEntity seat) {
+        this.seat = seat;
+    }
 }

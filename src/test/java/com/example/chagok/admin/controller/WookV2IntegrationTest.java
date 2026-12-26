@@ -123,6 +123,7 @@ class WookV2IntegrationTest {
     private final JsonMapper jsonMapper = JsonMapper.builder().build();
     private final HttpClient http = HttpClient.newHttpClient();
     private final Queue<CapturedPythonRequest> pythonRequests = new ConcurrentLinkedQueue<>();
+    private final ThreadLocal<String> currentRequestBody = new ThreadLocal<>();
 
     private HttpServer pythonServer;
     private volatile HttpHandler pythonHandler;
@@ -164,12 +165,15 @@ class WookV2IntegrationTest {
         pythonServer.createContext("/wook-analysis/v2/", exchange -> {
             try (exchange) {
                 String body = new String(exchange.getRequestBody().readAllBytes(), UTF_8);
+                currentRequestBody.set(body);
                 pythonRequests.add(new CapturedPythonRequest(
                         exchange.getRequestMethod(),
                         exchange.getRequestURI().getPath(),
                         exchange.getRequestHeaders().getFirst("Content-Type"),
                         body));
                 pythonHandler.handle(exchange);
+            } finally {
+                currentRequestBody.remove();
             }
         });
         pythonServer.start();
@@ -949,6 +953,331 @@ class WookV2IntegrationTest {
         assertThat(v3.path("plate").asString()).isEqualTo("33다3333");
         assertThat(v3.path("version").asInt()).isEqualTo(1);
         assertThat(v3.path("seat_ids").toString()).isEqualTo("[301]");
+        // A later parking update must move both current vehicle link and the open record.
+        assertThat(recordStore.values()).allSatisfy(record -> {
+            assertThat(record.getVehicle().getSeat()).isSameAs(record.getSeat());
+            assertThat(record.getSeat().getOccupancyStatus()).isEqualTo(OccupancyStatus.OCCUPIED);
+        });
+    }
+
+    @Test
+    void validatesAnalysisOptionsPassesSeparatePlateAndParkingJsonAndIsolatesConcurrentSessions() throws Exception {
+        // 1) Invalid vehicleRetentionSec -> 400
+        for (String bad : List.of("0", "1.19", "3.01", "-1.2", "NaN", "Infinity", "-Infinity", "abc", "1.5d")) {
+            var res = postSessionWithOptions(admin1AToken, ZONE_3_ID, "geometry", "parallel", false,
+                    bad, null, null, null);
+            assertThat(res.statusCode()).as("retention=%s", bad).isEqualTo(400);
+        }
+        // 2) Invalid plateFrameStep -> 400
+        for (String bad : List.of("0", "-1", "31", "2.5", "abc", "NaN")) {
+            var res = postSessionWithOptions(admin1AToken, ZONE_3_ID, "geometry", "parallel", false,
+                    null, bad, null, null);
+            assertThat(res.statusCode()).as("plateFrameStep=%s", bad).isEqualTo(400);
+        }
+        // 3) Invalid plateLostFrames -> 400
+        for (String bad : List.of("0", "-5", "121", "15.5", "abc")) {
+            var res = postSessionWithOptions(admin1AToken, ZONE_3_ID, "geometry", "parallel", false,
+                    null, null, bad, null);
+            assertThat(res.statusCode()).as("plateLostFrames=%s", bad).isEqualTo(400);
+        }
+        // 4) Invalid plateMaxOcrRuns -> 400
+        for (String bad : List.of("0", "-1", "61", "12.5", "xyz")) {
+            var res = postSessionWithOptions(admin1AToken, ZONE_3_ID, "geometry", "parallel", false,
+                    null, null, null, bad);
+            assertThat(res.statusCode()).as("plateMaxOcrRuns=%s", bad).isEqualTo(400);
+        }
+        assertThat(pythonRequests).isEmpty();
+
+        // 5) Omitted/blank options -> server applies exact defaults (1.2, 2, 15, 12)
+        pythonHandler = exchange -> {
+            String body = currentRequestBody.get();
+            String sid = extractFormField(body, "session_id");
+            String src = exchange.getRequestURI().getPath().endsWith("/plate") ? "plate" : "parking";
+            startNdjson(exchange);
+            writeLine(exchange, pyEvent(sid, src, 1, "source_complete", 0.2, "{}"));
+        };
+
+        var defaultResp = postSessionWithOptions(admin1AToken, ZONE_3_ID, "geometry", "parallel", false,
+                "   ", "", "", "");
+        assertThat(defaultResp.statusCode()).isEqualTo(202);
+        JsonNode defaultAccepted = jsonMapper.readTree(defaultResp.body());
+        String defaultSid = defaultAccepted.path("session_id").asString();
+        assertThat(defaultAccepted.path("analysisOptions").path("vehicleRetentionSec").asDouble()).isEqualTo(1.2);
+        assertThat(defaultAccepted.path("analysisOptions").path("plateFrameStep").asInt()).isEqualTo(2);
+        assertThat(defaultAccepted.path("analysisOptions").path("plateLostFrames").asInt()).isEqualTo(15);
+        assertThat(defaultAccepted.path("analysisOptions").path("plateMaxOcrRuns").asInt()).isEqualTo(12);
+        readAllEvents(defaultSid, 0, admin1AToken, true);
+
+        JsonNode defaultPlateOpts = jsonMapper.readTree(extractFormField(lastRequestBodyFor("/wook-analysis/v2/plate"), "options"));
+        assertThat(defaultPlateOpts.path("plate_frame_step").asInt()).isEqualTo(2);
+        assertThat(defaultPlateOpts.path("plate_lost_frames").asInt()).isEqualTo(15);
+        assertThat(defaultPlateOpts.path("max_ocr_runs").asInt()).isEqualTo(12);
+        assertThat(defaultPlateOpts.path("track_interval_sec").asDouble()).isEqualTo(0.25);
+        assertThat(defaultPlateOpts.path("ocr_interval_sec").asDouble()).isEqualTo(0.3);
+        assertThat(defaultPlateOpts.has("relink_limit_sec")).isFalse();
+
+        JsonNode defaultParkingOpts = jsonMapper.readTree(extractFormField(lastRequestBodyFor("/wook-analysis/v2/parking"), "options"));
+        assertThat(defaultParkingOpts.path("relink_limit_sec").asDouble()).isEqualTo(1.2);
+        assertThat(defaultParkingOpts.path("track_buffer_sec").asDouble()).isEqualTo(1.2);
+        assertThat(defaultParkingOpts.path("stop_confirm_sec").asDouble()).isEqualTo(2.0);
+        assertThat(defaultParkingOpts.path("parking_confirm_sec").asDouble()).isEqualTo(2.0);
+        // Plate frame options MUST NOT be applied to parking video options!
+        assertThat(defaultParkingOpts.has("plate_frame_step")).isFalse();
+        assertThat(defaultParkingOpts.has("plate_lost_frames")).isFalse();
+        assertThat(defaultParkingOpts.has("max_ocr_runs")).isFalse();
+
+        // 6) Concurrent session isolation: admin1A (1.2, 2, 15, 12) vs admin1B (2.4, 5, 40, 20)
+        pythonRequests.clear();
+        var allFourArrived = new CountDownLatch(4);
+        var releaseAll = new CountDownLatch(1);
+        Map<String, JsonNode> plateOptsBySid = new ConcurrentHashMap<>();
+        Map<String, JsonNode> parkingOptsBySid = new ConcurrentHashMap<>();
+
+        pythonHandler = exchange -> {
+            String body = currentRequestBody.get();
+            String sid = extractFormField(body, "session_id");
+            JsonNode opts = jsonMapper.readTree(extractFormField(body, "options"));
+            String src = exchange.getRequestURI().getPath().endsWith("/plate") ? "plate" : "parking";
+            if ("plate".equals(src)) {
+                plateOptsBySid.put(sid, opts);
+            } else {
+                parkingOptsBySid.put(sid, opts);
+            }
+            allFourArrived.countDown();
+            awaitLatch(releaseAll);
+            startNdjson(exchange);
+            writeLine(exchange, pyEvent(sid, src, 1, "source_complete", 0.3, "{}"));
+        };
+
+        var respA = postSessionWithOptions(admin1AToken, ZONE_3_ID, "geometry", "parallel", false,
+                "1.2", "2", "15", "12");
+        var respB = postSessionWithOptions(admin1BToken, ZONE_3_ID, "slot", "parallel", false,
+                "2.4", "5", "40", "20");
+        assertThat(respA.statusCode()).isEqualTo(202);
+        assertThat(respB.statusCode()).isEqualTo(202);
+        String sidA = jsonMapper.readTree(respA.body()).path("session_id").asString();
+        String sidB = jsonMapper.readTree(respB.body()).path("session_id").asString();
+
+        assertThat(allFourArrived.await(5, SECONDS)).isTrue();
+        releaseAll.countDown();
+
+        readAllEvents(sidA, 0, admin1AToken, true);
+        readAllEvents(sidB, 0, admin1BToken, true);
+
+        assertThat(parkingOptsBySid.get(sidA).path("relink_limit_sec").asDouble()).isEqualTo(1.2);
+        assertThat(parkingOptsBySid.get(sidA).path("track_buffer_sec").asDouble()).isEqualTo(1.2);
+        assertThat(plateOptsBySid.get(sidA).path("plate_frame_step").asInt()).isEqualTo(2);
+        assertThat(plateOptsBySid.get(sidA).path("plate_lost_frames").asInt()).isEqualTo(15);
+        assertThat(plateOptsBySid.get(sidA).path("max_ocr_runs").asInt()).isEqualTo(12);
+
+        assertThat(parkingOptsBySid.get(sidB).path("relink_limit_sec").asDouble()).isEqualTo(2.4);
+        assertThat(parkingOptsBySid.get(sidB).path("track_buffer_sec").asDouble()).isEqualTo(2.4);
+        assertThat(plateOptsBySid.get(sidB).path("plate_frame_step").asInt()).isEqualTo(5);
+        assertThat(plateOptsBySid.get(sidB).path("plate_lost_frames").asInt()).isEqualTo(40);
+        assertThat(plateOptsBySid.get(sidB).path("max_ocr_runs").asInt()).isEqualTo(20);
+
+        JsonNode snapA = jsonMapper.readTree(getJson(BASE + "/sessions/" + sidA, admin1AToken, true).body());
+        JsonNode snapB = jsonMapper.readTree(getJson(BASE + "/sessions/" + sidB, admin1BToken, true).body());
+        assertThat(snapA.path("analysisOptions").path("vehicleRetentionSec").asDouble()).isEqualTo(1.2);
+        assertThat(snapB.path("analysisOptions").path("vehicleRetentionSec").asDouble()).isEqualTo(2.4);
+        assertThat(snapB.path("analysisOptions").path("plateFrameStep").asInt()).isEqualTo(5);
+        assertThat(snapB.path("analysisOptions").path("plateLostFrames").asInt()).isEqualTo(40);
+        assertThat(snapB.path("analysisOptions").path("plateMaxOcrRuns").asInt()).isEqualTo(20);
+    }
+
+    @Test
+    void completesWithoutAnySubscriberDeduplicatesReplayedEventsAndKeepsManualModeFreeOfAutoDbWrites()
+            throws Exception {
+        var bothDone = new CountDownLatch(2);
+        pythonHandler = exchange -> {
+            String body = currentRequestBody.get();
+            String sid = extractFormField(body, "session_id");
+            String path = exchange.getRequestURI().getPath();
+            startNdjson(exchange);
+            if (path.endsWith("/plate")) {
+                writeLine(exchange, pyEvent(sid, "plate", 1, "plate_result", 1.1,
+                        "{\"detection_id\":\"d1\",\"entry_order\":1,\"plate\":\"12가3456\",\"ocr_status\":\"OK\"}"));
+                // Duplicate plate_result with new seq -> must NOT appear twice in eventLog or plates!
+                writeLine(exchange, pyEvent(sid, "plate", 2, "plate_result", 1.2,
+                        "{\"detection_id\":\"d1\",\"entry_order\":1,\"plate\":\"12가3456\",\"ocr_status\":\"OK\"}"));
+                writeLine(exchange, pyEvent(sid, "plate", 3, "source_complete", 2.0, "{}"));
+            } else {
+                writeLine(exchange, pyEvent(sid, "parking", 1, "vehicle_entered", 1.3,
+                        "{\"entry_order\":1,\"analysis_vehicle_id\":\"v1\",\"initial_track_id\":1}"));
+                // Duplicate vehicle_entered with new seq -> must NOT appear twice in eventLog or vehicles!
+                writeLine(exchange, pyEvent(sid, "parking", 2, "vehicle_entered", 1.4,
+                        "{\"entry_order\":1,\"analysis_vehicle_id\":\"v1\",\"initial_track_id\":1}"));
+                writeLine(exchange, pyEvent(sid, "parking", 3, "parking_changed", 2.1,
+                        "{\"analysis_vehicle_id\":\"v1\",\"version\":2,\"parking_status\":\"PARKED\",\"seat_ids\":[301],\"seat_nos\":[\"A-01\"]}"));
+                // Stale parking_changed version=1 -> must NOT appear in eventLog!
+                writeLine(exchange, pyEvent(sid, "parking", 4, "parking_changed", 1.9,
+                        "{\"analysis_vehicle_id\":\"v1\",\"version\":1,\"parking_status\":\"NOT_PARKED\",\"seat_ids\":[],\"seat_nos\":[]}"));
+                writeLine(exchange, pyEvent(sid, "parking", 5, "source_complete", 2.5, "{}"));
+            }
+            bothDone.countDown();
+        };
+
+        // Start session with persist=false and DO NOT connect any SSE/NDJSON subscriber during execution
+        var accepted = postSessionWithOptions(admin1AToken, ZONE_3_ID, "geometry", "parallel", false,
+                "3.0", "3", "20", "15");
+        assertThat(accepted.statusCode()).isEqualTo(202);
+        String sid = jsonMapper.readTree(accepted.body()).path("session_id").asString();
+        assertThat(bothDone.await(5, SECONDS)).isTrue();
+
+        // Restore via GET /sessions/latest?branchId=1 after completion
+        JsonNode latest = null;
+        for (int i = 0; i < 40; i++) {
+            var res = getJson(BASE + "/sessions/latest?branchId=1", admin1AToken, true);
+            if (res.statusCode() == 200) {
+                JsonNode candidate = jsonMapper.readTree(res.body());
+                if ("COMPLETED".equals(candidate.path("status").asString())) {
+                    latest = candidate;
+                    break;
+                }
+            }
+            Thread.sleep(30);
+        }
+        assertThat(latest).isNotNull();
+        assertThat(latest.path("session_id").asString()).isEqualTo(sid);
+        assertThat(latest.path("analysisOptions").path("vehicleRetentionSec").asDouble()).isEqualTo(3.0);
+        assertThat(latest.path("vehicles")).hasSize(1);
+        assertThat(latest.path("plates")).hasSize(1);
+
+        // Replay full event stream after completion -> NO duplicate vehicle_entered, plate_result, or stale parking_changed!
+        List<JsonNode> replayed = readAllEvents(sid, 0, admin1AToken, true);
+        assertThat(replayed.stream().filter(e -> "plate_result".equals(e.path("type").asString())).count()).isEqualTo(1);
+        assertThat(replayed.stream().filter(e -> "vehicle_entered".equals(e.path("type").asString())).count()).isEqualTo(1);
+        assertThat(replayed.stream().filter(e -> "parking_changed".equals(e.path("type").asString())).count()).isEqualTo(1);
+
+        // Reconnecting with after=last_event_seq returns 0 duplicate events
+        long lastSeq = latest.path("last_event_seq").asLong();
+        List<JsonNode> afterLast = readAllEvents(sid, lastSeq, admin1AToken, true);
+        assertThat(afterLast).isEmpty();
+
+        // No operational DB writes before manual save; /records returns 0 persisted rows
+        assertThat(vehicleStore).isEmpty();
+        assertThat(recordStore).isEmpty();
+        assertThat(analysisStore).isEmpty();
+        assertThat(seat301.getOccupancyStatus()).isEqualTo(OccupancyStatus.EMPTY);
+        JsonNode preSaveRecords = jsonMapper.readTree(getJson(BASE + "/sessions/" + sid + "/records", admin1AToken, true).body());
+        assertThat(preSaveRecords.path("total_count").asInt()).isEqualTo(0);
+    }
+
+    @Test
+    void propagatesOptionalConfidenceAcrossEventsSnapshotsAndRecordsWithoutAlteringMatchingOrSavePolicy()
+            throws Exception {
+        pythonHandler = exchange -> {
+            String path = exchange.getRequestURI().getPath();
+            String sessionId = extractFormField(lastRequestBodyFor(path), "session_id");
+            startNdjson(exchange);
+            if (path.endsWith("/plate")) {
+                // v1: plate_detection + ocr_vote_agreement만 존재 (vehicle_detection은 parking 측에서 병합)
+                writeLine(exchange, pyEvent(sessionId, "plate", 1, "plate_result", 0.5,
+                        "{\"detection_id\":\"det-c1\",\"entry_order\":1,\"plate\":\"12가3456\",\"ocr_status\":\"OK\","
+                                + "\"confidence\":{\"vehicle_detection\":null,\"plate_detection\":0.88,\"ocr_vote_agreement\":0.75}}"));
+                // v2: 과거 Python 응답처럼 confidence 필드 자체가 없음 -> null 유지, 기존 매칭·저장 정상
+                writeLine(exchange, pyEvent(sessionId, "plate", 2, "plate_result", 0.9,
+                        "{\"detection_id\":\"det-c2\",\"entry_order\":2,\"plate\":\"34나5678\",\"ocr_status\":\"OK\"}"));
+                // v3: OCR 실패 + 범위 초과(1.5) 신뢰도는 null로 정규화되고 유효 값(0.62)만 보존
+                writeLine(exchange, pyEvent(sessionId, "plate", 3, "plate_result", 1.3,
+                        "{\"detection_id\":\"det-c3\",\"entry_order\":3,\"plate\":null,\"ocr_status\":\"OCR_ERROR\","
+                                + "\"confidence\":{\"plate_detection\":0.62,\"ocr_vote_agreement\":1.5}}"));
+                writeLine(exchange, pyEvent(sessionId, "plate", 4, "source_complete", 1.5, "{}"));
+            } else {
+                writeLine(exchange, pyEvent(sessionId, "parking", 1, "vehicle_entered", 0.6,
+                        "{\"entry_order\":1,\"analysis_vehicle_id\":\"vc1\",\"initial_track_id\":\"10\","
+                                + "\"confidence\":{\"vehicle_detection\":0.91}}"));
+                writeLine(exchange, pyEvent(sessionId, "parking", 2, "parking_changed", 1.1,
+                        "{\"analysis_vehicle_id\":\"vc1\",\"version\":1,\"parking_status\":\"PARKED\","
+                                + "\"seat_ids\":[301],\"seat_nos\":[\"A-01\"],"
+                                + "\"confidence\":{\"vehicle_detection\":0.94}}"));
+                // v2: parking에도 confidence 없음 -> 전체 null
+                writeLine(exchange, pyEvent(sessionId, "parking", 3, "vehicle_entered", 1.0,
+                        "{\"entry_order\":2,\"analysis_vehicle_id\":\"vc2\",\"initial_track_id\":\"20\"}"));
+                writeLine(exchange, pyEvent(sessionId, "parking", 4, "parking_changed", 1.4,
+                        "{\"analysis_vehicle_id\":\"vc2\",\"version\":1,\"parking_status\":\"PARKED\","
+                                + "\"seat_ids\":[302],\"seat_nos\":[\"A-02\"]}"));
+                // v3: 음수(-0.2) vehicle_detection -> null, plate_detection(0.62)만 보존
+                writeLine(exchange, pyEvent(sessionId, "parking", 5, "vehicle_entered", 1.5,
+                        "{\"entry_order\":3,\"analysis_vehicle_id\":\"vc3\",\"initial_track_id\":\"30\","
+                                + "\"confidence\":{\"vehicle_detection\":-0.2}}"));
+                writeLine(exchange, pyEvent(sessionId, "parking", 6, "parking_changed", 1.8,
+                        "{\"analysis_vehicle_id\":\"vc3\",\"version\":1,\"parking_status\":\"PARKED\","
+                                + "\"seat_ids\":[303],\"seat_nos\":[\"A-03\"]}"));
+                writeLine(exchange, pyEvent(sessionId, "parking", 7, "source_complete", 2.0, "{}"));
+            }
+        };
+
+        String sessionId = startAndGetSessionId(ZONE_3_ID, "geometry", "sequential", false);
+        List<JsonNode> events = readAllEvents(sessionId, 0, admin1AToken, true);
+        assertThat(events.get(events.size() - 1).path("data").path("status").asString()).isEqualTo("COMPLETED");
+
+        // match_result 이벤트에 식별자별 병합 신뢰도가 올바르게 전달되는지 검증
+        List<JsonNode> confirmedMatches = events.stream()
+                .filter(e -> "match_result".equals(e.path("type").asString())
+                        && List.of("MATCHED", "OCR_ERROR").contains(e.path("data").path("match_status").asString()))
+                .toList();
+        assertThat(confirmedMatches).hasSize(3);
+
+        JsonNode m1Conf = confirmedMatches.get(0).path("data").path("confidence");
+        assertThat(m1Conf.path("vehicle_detection").asDouble()).isEqualTo(0.91);
+        assertThat(m1Conf.path("plate_detection").asDouble()).isEqualTo(0.88);
+        assertThat(m1Conf.path("ocr_vote_agreement").asDouble()).isEqualTo(0.75);
+
+        assertThat(confirmedMatches.get(1).path("data").path("confidence").isNull()).isTrue();
+
+        JsonNode m3Conf = confirmedMatches.get(2).path("data").path("confidence");
+        assertThat(m3Conf.path("vehicle_detection").isNull()).isTrue();
+        assertThat(m3Conf.path("plate_detection").asDouble()).isEqualTo(0.62);
+        assertThat(m3Conf.path("ocr_vote_agreement").isNull()).isTrue();
+
+        // 세션 스냅샷 검증: parking_changed의 vehicle_detection(0.94) 갱신까지 반영
+        JsonNode snap = jsonMapper.readTree(getJson(BASE + "/sessions/" + sessionId, admin1AToken, true).body());
+        assertThat(snap.path("plates")).hasSize(3);
+        assertThat(snap.path("plates").get(0).path("confidence").path("plate_detection").asDouble()).isEqualTo(0.88);
+        assertThat(snap.path("plates").get(0).path("confidence").path("ocr_vote_agreement").asDouble()).isEqualTo(0.75);
+        assertThat(snap.path("plates").get(0).path("confidence").path("vehicle_detection").isNull()).isTrue();
+        assertThat(snap.path("plates").get(1).path("confidence").isNull()).isTrue();
+
+        JsonNode vc1 = snap.path("vehicles").get(0);
+        assertThat(vc1.path("analysis_vehicle_id").asString()).isEqualTo("vc1");
+        assertThat(vc1.path("confidence").path("vehicle_detection").asDouble()).isEqualTo(0.94);
+        assertThat(vc1.path("confidence").path("plate_detection").asDouble()).isEqualTo(0.88);
+        assertThat(vc1.path("confidence").path("ocr_vote_agreement").asDouble()).isEqualTo(0.75);
+
+        JsonNode vc2 = snap.path("vehicles").get(1);
+        assertThat(vc2.path("analysis_vehicle_id").asString()).isEqualTo("vc2");
+        assertThat(vc2.path("confidence").isNull()).isTrue();
+
+        JsonNode vc3 = snap.path("vehicles").get(2);
+        assertThat(vc3.path("analysis_vehicle_id").asString()).isEqualTo("vc3");
+        assertThat(vc3.path("confidence").path("vehicle_detection").isNull()).isTrue();
+        assertThat(vc3.path("confidence").path("plate_detection").asDouble()).isEqualTo(0.62);
+        assertThat(vc3.path("confidence").path("ocr_vote_agreement").isNull()).isTrue();
+
+        // 기존 수동 저장 정책이 신뢰도 유무와 무관하게 그대로 동작하는지 검증 (vc1, vc2 모두 저장 성공)
+        assertThat(postSave(sessionId, "vc1", 1, admin1AToken, true).statusCode()).isEqualTo(200);
+        assertThat(postSave(sessionId, "vc2", 1, admin1AToken, true).statusCode()).isEqualTo(200);
+
+        // 메모리 세션 유지 중 /records 조회 시 vc1은 신뢰도 포함, vc2는 null
+        JsonNode liveRecords = jsonMapper.readTree(
+                getJson(BASE + "/sessions/" + sessionId + "/records", admin1AToken, true).body());
+        assertThat(liveRecords.path("records")).hasSize(2);
+        assertThat(liveRecords.path("records").get(0).path("confidence").path("vehicle_detection").asDouble())
+                .isEqualTo(0.94);
+        assertThat(liveRecords.path("records").get(1).path("confidence").isNull()).isTrue();
+
+        // 재시작 후 DB 복구 불가 과거 결과에서는 confidence를 만들어 내지 않고 null로 반환한다.
+        try (ConfigurableApplicationContext restarted = bootApp(5000)) {
+            wireRepositoryMocks(restarted);
+            String restartedOrigin = "http://127.0.0.1:"
+                    + restarted.getEnvironment().getRequiredProperty("local.server.port");
+            JsonNode dbRecords = jsonMapper.readTree(
+                    getJsonAt(restartedOrigin, BASE + "/sessions/" + sessionId + "/records", admin1AToken, true).body());
+            assertThat(dbRecords.path("records")).hasSize(2);
+            assertThat(dbRecords.path("records").get(0).path("confidence").isNull()).isTrue();
+            assertThat(dbRecords.path("records").get(1).path("confidence").isNull()).isTrue();
+        }
     }
 
     private String startAndGetSessionId(long zoneId, String engine, String execution, Boolean persist) throws Exception {
@@ -965,12 +1294,33 @@ class WookV2IntegrationTest {
     private HttpResponse<String> postSessionAt(
             String baseOrigin, String token, boolean useCookie, long zoneId, String engine, String execution, Boolean persist)
             throws Exception {
-        byte[] body = buildMultipart(zoneId, engine, execution, persist);
+        byte[] body = buildMultipart(zoneId, engine, execution, persist, null, null, null, null);
         var builder = HttpRequest.newBuilder(URI.create(baseOrigin + BASE + "/sessions"))
                 .timeout(Duration.ofSeconds(10))
                 .header(HttpHeaders.CONTENT_TYPE, "multipart/form-data; boundary=" + BOUNDARY)
                 .POST(HttpRequest.BodyPublishers.ofByteArray(body));
         applyAuth(builder, token, useCookie);
+        return http.send(builder.build(), HttpResponse.BodyHandlers.ofString(UTF_8));
+    }
+
+    private HttpResponse<String> postSessionWithOptions(
+            String token,
+            long zoneId,
+            String engine,
+            String execution,
+            Boolean persist,
+            String vehicleRetentionSec,
+            String plateFrameStep,
+            String plateLostFrames,
+            String plateMaxOcrRuns) throws Exception {
+        byte[] body = buildMultipart(
+                zoneId, engine, execution, persist,
+                vehicleRetentionSec, plateFrameStep, plateLostFrames, plateMaxOcrRuns);
+        var builder = HttpRequest.newBuilder(URI.create(origin + BASE + "/sessions"))
+                .timeout(Duration.ofSeconds(10))
+                .header(HttpHeaders.CONTENT_TYPE, "multipart/form-data; boundary=" + BOUNDARY)
+                .POST(HttpRequest.BodyPublishers.ofByteArray(body));
+        applyAuth(builder, token, true);
         return http.send(builder.build(), HttpResponse.BodyHandlers.ofString(UTF_8));
     }
 
@@ -1052,7 +1402,15 @@ class WookV2IntegrationTest {
         }
     }
 
-    private static byte[] buildMultipart(long zoneId, String engine, String execution, Boolean persist) {
+    private static byte[] buildMultipart(
+            long zoneId,
+            String engine,
+            String execution,
+            Boolean persist,
+            String vehicleRetentionSec,
+            String plateFrameStep,
+            String plateLostFrames,
+            String plateMaxOcrRuns) {
         StringBuilder sb = new StringBuilder();
         sb.append("--").append(BOUNDARY).append("\r\n")
                 .append("Content-Disposition: form-data; name=\"plateVideo\"; filename=\"plate.mp4\"\r\n")
@@ -1075,6 +1433,26 @@ class WookV2IntegrationTest {
             sb.append("--").append(BOUNDARY).append("\r\n")
                     .append("Content-Disposition: form-data; name=\"persist\"\r\n\r\n")
                     .append(persist).append("\r\n");
+        }
+        if (vehicleRetentionSec != null) {
+            sb.append("--").append(BOUNDARY).append("\r\n")
+                    .append("Content-Disposition: form-data; name=\"vehicleRetentionSec\"\r\n\r\n")
+                    .append(vehicleRetentionSec).append("\r\n");
+        }
+        if (plateFrameStep != null) {
+            sb.append("--").append(BOUNDARY).append("\r\n")
+                    .append("Content-Disposition: form-data; name=\"plateFrameStep\"\r\n\r\n")
+                    .append(plateFrameStep).append("\r\n");
+        }
+        if (plateLostFrames != null) {
+            sb.append("--").append(BOUNDARY).append("\r\n")
+                    .append("Content-Disposition: form-data; name=\"plateLostFrames\"\r\n\r\n")
+                    .append(plateLostFrames).append("\r\n");
+        }
+        if (plateMaxOcrRuns != null) {
+            sb.append("--").append(BOUNDARY).append("\r\n")
+                    .append("Content-Disposition: form-data; name=\"plateMaxOcrRuns\"\r\n\r\n")
+                    .append(plateMaxOcrRuns).append("\r\n");
         }
         sb.append("--").append(BOUNDARY).append("--\r\n");
         return sb.toString().getBytes(UTF_8);

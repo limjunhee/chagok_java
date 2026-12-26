@@ -67,7 +67,7 @@ public class MemberParkingStatusService {
         List<Count> counts = entityManager.createQuery("""
                 select f.branch.branchId, f.floorName, f.floorOrder, z.zoneName, s.occupancyStatus, count(s)
                 from SeatEntity s join s.zone z join z.floor f
-                where f.active = true and z.active = true and s.active = true
+                where f.active = true and z.active = true and s.active = true and s.retiredAt is null
                 group by f.branch.branchId, f.floorName, f.floorOrder, z.zoneName, s.occupancyStatus
                 """, Object[].class).getResultList().stream()
                 .map(row -> new Count((Long) row[0], (String) row[1], (Integer) row[2], (String) row[3],
