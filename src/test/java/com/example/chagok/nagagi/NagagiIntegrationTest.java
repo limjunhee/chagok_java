@@ -196,16 +196,15 @@ class NagagiIntegrationTest {
         TestBeanHolder.clockInstantRef = this.clockInstant;
 
         context = new SpringApplicationBuilder(TestConfig.class)
-                .properties(
-                        "server.port=0",
-                        "jwt.secret=MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU=",
-                        "jwt.expiration-ms=3600000",
-                        "app.plate-api.base-url=" + pythonBaseUrl,
-                        "app.nagagi.python-base-url=" + pythonBaseUrl,
-                        "app.nagagi.storage-dir=" + tempStorageDir.toAbsolutePath(),
-                        "app.nagagi.progress-throttle-ms=0",
-                        "app.nagagi.cleanup-interval=PT1H")
-                .run("--server.port=0");
+                .run(
+                        "--server.port=0",
+                        "--jwt.secret=MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU=",
+                        "--jwt.expiration-ms=3600000",
+                        "--app.plate-api.base-url=" + pythonBaseUrl,
+                        "--app.nagagi.python-base-url=" + pythonBaseUrl,
+                        "--app.nagagi.storage-dir=" + tempStorageDir.toAbsolutePath(),
+                        "--app.nagagi.progress-throttle-ms=0",
+                        "--app.nagagi.cleanup-interval=PT1H");
 
         serverPort = Integer.parseInt(context.getEnvironment().getProperty("local.server.port"));
         jsonMapper = context.getBean(JsonMapper.class);
