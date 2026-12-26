@@ -905,10 +905,14 @@ class WookExitIntegrationTest {
     }
 
     private JsonNode waitTerminalStatus(String sessionId, String token) throws Exception {
-        return waitUntil(sessionId, token, s -> {
+        waitUntil(sessionId, token, s -> {
             String st = s.path("status").asString();
             return "COMPLETED".equals(st) || "FAILED".equals(st) || "CANCELED".equals(st);
         });
+        // 상태가 먼저 COMPLETED로 바뀌고 분석 스레드는 조금 뒤에 끝난다 (그 전에는 되돌리기 불가)
+        // 이벤트 스트림은 스레드가 끝나야 닫히므로, 다 받은 뒤 상태를 다시 조회한다
+        assertThat(get(BASE + "/sessions/" + sessionId + "/events?after_seq=0", token).statusCode()).isEqualTo(200);
+        return waitUntil(sessionId, token, s -> true);
     }
 
     private JsonNode waitUntil(String sessionId, String token, java.util.function.Predicate<JsonNode> pred) throws Exception {
